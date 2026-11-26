@@ -9,6 +9,7 @@ bin
 tests
 !tests/
 tests/*
+!tests/gtsam_optimizer_checks.cc
 !tests/loop_closure_test.cc
 !tests/run_loop_closure_checks.py
 

@@ -420,6 +420,9 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
     }
     const auto submap_keyframe2 = keyframe2->GetCloud();
     if (!submap_keyframe2 || submap_keyframe1->empty() || submap_keyframe2->empty()) {
+        LOG_IF(INFO, options_.verbose_)
+            << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
+            << ": empty source or target cloud";
         return std::nullopt;
     }
 
@@ -435,6 +438,9 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
 std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& input) const {
     if (!input.target_cloud || !input.source_cloud || input.target_cloud->empty() ||
         input.source_cloud->empty()) {
+        LOG_IF(INFO, options_.verbose_)
+            << "Rejected loop " << input.candidate.idx1_ << " -> " << input.candidate.idx2_
+            << ": empty source or target cloud";
         return std::nullopt;
     }
 
@@ -473,12 +479,21 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
         target_pose = ndt.getFinalTransformation();
         ndt_score = ndt.getTransformationProbability();
         if (!target_pose.allFinite() || !std::isfinite(ndt_score)) {
+            LOG_IF(INFO, options_.verbose_)
+                << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
+                << ": non-finite NDT result at resolution=" << resolution
+                << " m, score=" << ndt_score;
             return std::nullopt;
         }
     }
-    // check if the loop candidate passes the geometry checks and the NDT score threshold
-    if (!converged || ndt_score <= options_.ndt_score_th_ ||
-        !PassesGeometryChecks(input, target_pose)) {
+    if (!converged || ndt_score <= options_.ndt_score_th_) {
+        LOG_IF(INFO, options_.verbose_)
+            << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
+            << (converged ? ": NDT score did not exceed threshold" : ": NDT did not converge")
+            << ", score=" << ndt_score << ", threshold=" << options_.ndt_score_th_;
+        return std::nullopt;
+    }
+    if (!PassesGeometryChecks(input, target_pose)) {
         return std::nullopt;
     }
 

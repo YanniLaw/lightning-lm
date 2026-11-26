@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -33,7 +34,6 @@ namespace lightning {
 class ThreadPool;
 
 // Owns the serial backend pipeline, loop-closure constraints, and graph optimizer.
-// Internal backend failures terminate the process.
 class PoseGraph {
    public:
     struct Options {
@@ -64,12 +64,13 @@ class PoseGraph {
     PoseGraph& operator=(const PoseGraph&) = delete;
 
     bool Init(const std::string& yaml_path);
+    bool IsOptimizationEnabled() const;
 
     // Accepts a scan-matched frontend result and assigns the backend ID. The
     // result is queued and processed by the unified backend work queue.
     Keyframe::Ptr AddKeyframe(const LIOResult& result);
 
-    // Returns a snapshot of the currently committed graph state. Use
+    // Returns all processed keyframes with their current map poses. Use
     // FlushAndGetMapSnapshot before saving when all queued work must be done.
     std::vector<KeyframeMapEntry> GetMapSnapshot() const;
 
@@ -97,6 +98,11 @@ class PoseGraph {
         std::vector<KeyframeMapEntry> snapshot;
     };
 
+    struct LoopConstraint {
+        RelativeConstraint constraint;
+        bool is_outlier = false;
+    };
+
     void AddWorkItem(std::function<WorkItem::Result()> task);
     void DrainWorkQueue();
 
@@ -107,9 +113,14 @@ class PoseGraph {
     void CompleteFlush(const std::shared_ptr<FlushState>& flush_state,
                        std::vector<KeyframeMapEntry> snapshot);
 
-    bool AddKeyframeToGraph(const Keyframe::Ptr& current);
-    void AddLoopConstraints(const std::vector<LoopCandidate>& constraints);
-    bool OptimizeGraph();
+    bool AddKeyframeToGraph(GraphOptimizer& optimizer, std::size_t index,
+                            bool& added_constraint);
+    bool AddLoopConstraints(const std::vector<LoopCandidate>& constraints);
+    // A missing result signals failure. A default result means no solve was needed.
+    std::optional<OptimizationResult> TryOptimizeBatch(
+        const std::vector<LoopCandidate>& constraints);
+    bool RebuildOptimizer();
+    bool OptimizeGraph(const std::vector<LoopCandidate>& constraints);
 
     // Caller holds graph_mutex_.
     PoseGraphDataPtr CreateDataSnapshot(bool optimized);
@@ -136,8 +147,7 @@ class PoseGraph {
     std::mutex work_queue_mutex_;
     std::unique_ptr<WorkQueue> work_queue_;
 
-    std::size_t unoptimized_nodes_ = 0;
-    bool graph_dirty_ = false;
+    std::size_t keyframes_since_last_batch_ = 0;
 
     OptimizedCallback optimized_callback_;
     DataCallback data_callback_;
@@ -145,12 +155,13 @@ class PoseGraph {
     SE3 map_from_local_ = SE3();  // Protected by graph_mutex_.
 
     std::unique_ptr<GraphOptimizer> optimizer_;
+    std::size_t committed_keyframe_count_ = 0;
 
     Mat6d info_motion_ = Mat6d::Identity();
     Mat6d info_loops_ = Mat6d::Identity();
 
     std::uint64_t next_constraint_id_ = 1;
-    std::vector<PoseGraphConstraint> loop_constraints_;
+    std::vector<LoopConstraint> loop_constraints_;
     std::set<std::pair<std::uint64_t, std::uint64_t>> loop_pairs_;
 };
 

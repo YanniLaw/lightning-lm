@@ -106,11 +106,12 @@ Ubuntu 20.04 应该也可行，未测试。
 - OpenCV
 - PCL
 - yaml-cpp
+- GTSAM 4.2
 - glog
 - gflags
 - pcl_conversions
 
-在Ubuntu 22.04上，执行：```bash ./scripts/install_dep.sh```即可。
+在 Ubuntu 24.04 和 ROS 2 Jazzy 环境中，用 `bash ./scripts/install_dep.sh` 安装依赖。
 
 ### 编译
 

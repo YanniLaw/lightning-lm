@@ -123,11 +123,12 @@ Ubuntu 20.04 should also work, but not tested.
 - OpenCV
 - PCL
 - yaml-cpp
+- GTSAM 4.2
 - glog
 - gflags
 - pcl_conversions
 
-On Ubuntu 22.04, run: ```bash ./scripts/install_dep.sh```.
+On Ubuntu 24.04 with ROS 2 Jazzy, install the dependencies with `bash ./scripts/install_dep.sh`.
 
 ### Build
 
