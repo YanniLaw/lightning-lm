@@ -232,60 +232,72 @@ Keyframe::Ptr PoseGraph::AddKeyframe(const LIOResult& result) {
     return keyframe;
 }
 
-std::vector<KeyframeMapEntry> PoseGraph::GetMapSnapshot() const {
+std::vector<MapKeyframe> PoseGraph::GetMapKeyframes() const {
     std::lock_guard<std::mutex> graph_lock(graph_mutex_);
+    return CopyMapKeyframes();
+}
 
+std::optional<MapSnapshot> PoseGraph::GetMapSnapshotIfChanged(
+    std::uint64_t last_version) const {
+  std::lock_guard<std::mutex> lock(graph_mutex_);
+  if (graph_version_ <= last_version) {
+    return std::nullopt;
+  }
+  return MapSnapshot{graph_version_, CopyMapKeyframes()};
+}
+
+std::vector<MapKeyframe> PoseGraph::CopyMapKeyframes() const {
     const auto& keyframes = keyframes_.GetAll();
 
-    std::vector<KeyframeMapEntry> snapshot;
-    snapshot.reserve(keyframes.size());
+    std::vector<MapKeyframe> map_keyframes;
+    map_keyframes.reserve(keyframes.size());
     for (const auto& keyframe : keyframes) {
         if (!keyframe || !keyframe->GetCloud()) {
             continue;
         }
 
-        KeyframeMapEntry entry;
-        entry.id = keyframe->GetID();
-        entry.timestamp = keyframe->GetState().timestamp_;
-        entry.cloud = keyframe->GetCloud();
-        entry.lio_pose = keyframe->GetLIOPose();
-        entry.optimized_pose = keyframe->GetOptPose();
-        snapshot.emplace_back(std::move(entry));
+        MapKeyframe map_keyframe;
+        map_keyframe.id = keyframe->GetID();
+        map_keyframe.timestamp = keyframe->GetState().timestamp_;
+        map_keyframe.cloud = keyframe->GetCloud();
+        map_keyframe.lio_pose = keyframe->GetLIOPose();
+        map_keyframe.optimized_pose = keyframe->GetOptPose();
+        map_keyframes.emplace_back(std::move(map_keyframe));
     }
-    return snapshot;
+    return map_keyframes;
 }
 
-bool PoseGraph::FlushAndGetMapSnapshot(std::vector<KeyframeMapEntry>* snapshot) {
-    if (snapshot == nullptr) {
+bool PoseGraph::FlushAndGetMapKeyframes(std::vector<MapKeyframe>* keyframes) {
+    if (keyframes == nullptr) {
         return false;
     }
-    return Flush(snapshot);
+    return Flush(keyframes);
 }
 
-bool PoseGraph::Flush(std::vector<KeyframeMapEntry>* snapshot) {
+bool PoseGraph::Flush(std::vector<MapKeyframe>* keyframes) {
     if (!initialized_) {
         return false;
     }
 
     std::lock_guard<std::mutex> flush_lock(flush_mutex_);
     if (stopped_.load()) {
-        if (snapshot != nullptr) {
-            *snapshot = GetMapSnapshot();
+        if (keyframes != nullptr) {
+            *keyframes = GetMapKeyframes();
         }
         return true;
     }
 
     const auto flush_state = std::make_shared<FlushState>();
-    AddWorkItem([this, flush_state, snapshot]() {
+    AddWorkItem([this, flush_state, keyframes]() {
         // Insert the completion before any work accepted after this barrier.
         // DrainWorkQueue resumes it only after WhenDone and optimization finish.
         std::lock_guard<std::mutex> lock(work_queue_mutex_);
-        work_queue_->push_front({std::chrono::steady_clock::now(), [this, flush_state, snapshot]() {
-                                     std::vector<KeyframeMapEntry> map_snapshot;
-                                     if (snapshot != nullptr) {
-                                         map_snapshot = GetMapSnapshot();
+        work_queue_->push_front({std::chrono::steady_clock::now(), [this, flush_state, keyframes]() {
+                                     std::vector<MapKeyframe> map_keyframes;
+                                     if (keyframes != nullptr) {
+                                         map_keyframes = GetMapKeyframes();
                                      }
-                                     CompleteFlush(flush_state, std::move(map_snapshot));
+                                     CompleteFlush(flush_state, std::move(map_keyframes));
                                      return WorkItem::Result::kDoNotRunOptimization;
                                  }});
         return WorkItem::Result::kRunOptimization;
@@ -293,8 +305,8 @@ bool PoseGraph::Flush(std::vector<KeyframeMapEntry>* snapshot) {
 
     std::unique_lock<std::mutex> lock(flush_state->mutex);
     flush_state->condition.wait(lock, [&flush_state]() { return flush_state->done; });
-    if (snapshot != nullptr) {
-        *snapshot = std::move(flush_state->snapshot);
+    if (keyframes != nullptr) {
+        *keyframes = std::move(flush_state->keyframes);
     }
     return true;
 }
@@ -390,6 +402,7 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
         std::lock_guard<std::mutex> lock(graph_mutex_);
         keyframe->SetOptPose(map_from_local_ * keyframe->GetLIOPose());
         keyframes_.Add(keyframe);
+        ++graph_version_;
 
         if (options_.verbose_) {
             LOG(INFO) << "Add keyframe " << keyframe->GetID()
@@ -413,7 +426,7 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
     if (options_.enable_loop_closing_) {
         // Keyframes and poses are stable within this serial work item. Keep
         // descriptor preparation outside the mutex used by map snapshots.
-        auto inputs = loop_closing_.PrepareMatches(keyframe, keyframes_); // TODO: 这一步应该放到线程池中异步进行!!!
+        auto inputs = loop_closing_.PrepareMatches(keyframe, keyframes_);
         loop_closing_.ScheduleMatches(std::move(inputs));
         loop_closing_.NotifyEndOfNode();
     }
@@ -445,8 +458,11 @@ void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
         loop_count = loop_constraints_.size();
         optimized_callback = optimized_callback_;
         data_callback = data_callback_;
-        if (data_callback && optimized) {
-            data_snapshot = CreateDataSnapshot(true);
+        if (optimized) {
+            ++graph_version_;
+            if (data_callback) {
+                data_snapshot = CreateDataSnapshot(true);
+            }
         }
     }
 
@@ -478,10 +494,10 @@ void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
 }
 
 void PoseGraph::CompleteFlush(const std::shared_ptr<FlushState>& flush_state,
-                              std::vector<KeyframeMapEntry> snapshot) {
+                              std::vector<MapKeyframe> keyframes) {
     {
         std::lock_guard<std::mutex> lock(flush_state->mutex);
-        flush_state->snapshot = std::move(snapshot);
+        flush_state->keyframes = std::move(keyframes);
         flush_state->done = true;
     }
     flush_state->condition.notify_all();
@@ -700,7 +716,7 @@ bool PoseGraph::OptimizeGraph(const std::vector<LoopCandidate>& constraints) {
 
 PoseGraphDataPtr PoseGraph::CreateDataSnapshot(bool optimized) {
     auto data = std::make_shared<PoseGraphData>();
-    data->version = ++data_version_;
+    data->version = graph_version_;
     data->optimized = optimized;
     data->map_from_local = map_from_local_;
 

@@ -119,6 +119,14 @@ void SlamSystem::StartSLAM(/*std::string map_name*/) {
     LOG(INFO) << "SLAM started.";
 }
 
+std::optional<MapSnapshot> SlamSystem::GetMapSnapshotIfChanged(
+    std::uint64_t last_version) const {
+  if (!pose_graph_) {
+    return std::nullopt;
+  }
+  return pose_graph_->GetMapSnapshotIfChanged(last_version);
+}
+
 void SlamSystem::SaveMap(const std::string& path) {
     std::string save_path = path;
     if (save_path.empty()) {
@@ -140,8 +148,8 @@ void SlamSystem::SaveMap(const std::string& path) {
         return;
     }
 
-    std::vector<KeyframeMapEntry> keyframes;
-    if (!pose_graph_->FlushAndGetMapSnapshot(&keyframes)) {
+    std::vector<MapKeyframe> keyframes;
+    if (!pose_graph_->FlushAndGetMapKeyframes(&keyframes)) {
         LOG(ERROR) << "pose graph flush failed; map was not saved";
         return;
     }

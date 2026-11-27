@@ -71,12 +71,16 @@ class PoseGraph {
     Keyframe::Ptr AddKeyframe(const LIOResult& result);
 
     // Returns all processed keyframes with their current map poses. Use
-    // FlushAndGetMapSnapshot before saving when all queued work must be done.
-    std::vector<KeyframeMapEntry> GetMapSnapshot() const;
+    // FlushAndGetMapKeyframes before saving when all queued work must be done.
+    std::vector<MapKeyframe> GetMapKeyframes() const;
 
-    // Completes all work accepted before the call and returns a consistent map
-    // snapshot. Calls are serialized with one another.
-    bool FlushAndGetMapSnapshot(std::vector<KeyframeMapEntry>* snapshot);
+    // Captures keyframes and their graph version if the graph has changed.
+    std::optional<MapSnapshot> GetMapSnapshotIfChanged(
+        std::uint64_t last_version) const;
+
+    // Completes all work accepted before the call and collects the map keyframes.
+    // Calls are serialized with one another.
+    bool FlushAndGetMapKeyframes(std::vector<MapKeyframe>* keyframes);
 
     // Stops accepting new keyframes, flushes the backend, and joins workers.
     // The operation is idempotent.
@@ -95,7 +99,7 @@ class PoseGraph {
         std::mutex mutex;
         std::condition_variable condition;
         bool done = false;
-        std::vector<KeyframeMapEntry> snapshot;
+        std::vector<MapKeyframe> keyframes;
     };
 
     struct LoopConstraint {
@@ -108,10 +112,10 @@ class PoseGraph {
 
     WorkItem::Result HandleKeyframe(const Keyframe::Ptr& keyframe);
     void HandleWorkQueue(LoopClosing::MatchResult result);
-    // A null output drains work without materializing a map snapshot.
-    bool Flush(std::vector<KeyframeMapEntry>* snapshot);
+    // Pass null to drain the work queue alone.
+    bool Flush(std::vector<MapKeyframe>* keyframes);
     void CompleteFlush(const std::shared_ptr<FlushState>& flush_state,
-                       std::vector<KeyframeMapEntry> snapshot);
+                       std::vector<MapKeyframe> keyframes);
 
     bool AddKeyframeToGraph(GraphOptimizer& optimizer, std::size_t index,
                             bool& added_constraint);
@@ -123,6 +127,7 @@ class PoseGraph {
     bool OptimizeGraph(const std::vector<LoopCandidate>& constraints);
 
     // Caller holds graph_mutex_.
+    std::vector<MapKeyframe> CopyMapKeyframes() const;
     PoseGraphDataPtr CreateDataSnapshot(bool optimized);
 
     Options options_;
@@ -151,7 +156,7 @@ class PoseGraph {
 
     OptimizedCallback optimized_callback_;
     DataCallback data_callback_;
-    std::uint64_t data_version_ = 0;
+    std::uint64_t graph_version_ = 0;  // Protected by graph_mutex_.
     SE3 map_from_local_ = SE3();  // Protected by graph_mutex_.
 
     std::unique_ptr<GraphOptimizer> optimizer_;

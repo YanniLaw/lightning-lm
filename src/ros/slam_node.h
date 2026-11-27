@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <nav_msgs/msg/odometry.hpp>
@@ -36,6 +37,7 @@ class SlamNode final : public rclcpp::Node {
     void HandlePointCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr message);
     void HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message);
     void HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message);
+    void PublishGlobalMapIfChanged();
     SE3 GetMapFromLocal();
 
     std::string config_path_;
@@ -55,8 +57,10 @@ class SlamNode final : public rclcpp::Node {
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_subscription_;
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr livox_subscription_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr wheel_odometry_subscription_;
-    rclcpp::CallbackGroup::SharedPtr save_map_callback_group_;
+    rclcpp::CallbackGroup::SharedPtr map_callback_group_;
     rclcpp::Service<srv::SaveMap>::SharedPtr save_map_service_;
+    rclcpp::TimerBase::SharedPtr global_map_timer_;
+    std::uint64_t published_map_version_ = 0;
 };
 
 }  // namespace lightning::ros

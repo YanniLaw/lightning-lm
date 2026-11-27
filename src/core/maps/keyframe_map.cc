@@ -9,7 +9,7 @@
 
 namespace lightning {
 
-CloudPtr BuildKeyframeMap(const std::vector<KeyframeMapEntry>& keyframes,
+CloudPtr BuildKeyframeMap(const std::vector<MapKeyframe>& keyframes,
                           bool use_lio_pose,
                           bool use_voxel,
                           float resolution) {

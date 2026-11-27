@@ -32,11 +32,13 @@ class RosVisualization {
     // Queues the latest full pose-graph snapshot for ROS publication.
     // Ordinary updates are rate-limited; loop-optimized snapshots are flushed
     // at the next visualization timer tick.
-    void PublishPoseGraph(PoseGraphDataPtr data);
+    void SetPendingPoseGraph(PoseGraphDataPtr data);
     void PublishGridMap(GridMapDataPtr map);
+    bool HasGlobalMapSubscribers() const;
+    void PublishGlobalMap(const PointCloudType& cloud, double timestamp);
 
    private:
-    void PublishPendingPoseGraph();
+    void PublishPoseGraphIfDue();
     void PublishPoseGraphSnapshot(const PoseGraphData& data);
 
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr lio_path_pub_;
@@ -47,6 +49,7 @@ class RosVisualization {
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr registered_cloud_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr ivox_map_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr local_map_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_pub_;
     nav_msgs::msg::Path lio_path_;  // History in the frontend's local world.
     rclcpp::Time last_map_publish_time_{0, 0, RCL_ROS_TIME};
     const double local_map_publish_period_sec_;

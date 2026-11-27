@@ -10,8 +10,8 @@
 
 namespace lightning {
 
-/// Copy of the fields required to export a map without holding backend locks.
-struct KeyframeMapEntry {
+/// Poses and shared point cloud of a keyframe used to build the map.
+struct MapKeyframe {
     std::uint64_t id = 0;
     double timestamp = 0.0;
     std::shared_ptr<const PointCloudType> cloud;
@@ -19,8 +19,14 @@ struct KeyframeMapEntry {
     SE3 optimized_pose = SE3();
 };
 
+/// Map keyframes captured at one pose graph version.
+struct MapSnapshot {
+  std::uint64_t version = 0;
+  std::vector<MapKeyframe> keyframes;
+};
+
 /// Builds a point cloud map from a stable PoseGraph keyframe snapshot.
-CloudPtr BuildKeyframeMap(const std::vector<KeyframeMapEntry>& keyframes,
+CloudPtr BuildKeyframeMap(const std::vector<MapKeyframe>& keyframes,
                           bool use_lio_pose,
                           bool use_voxel = true,
                           float resolution = 0.1F);
