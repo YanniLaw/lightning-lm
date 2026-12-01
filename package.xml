@@ -19,6 +19,7 @@
     
     <depend>builtin_interfaces</depend>
     <depend>eigen</depend>
+    <depend>gtsam</depend>
     <depend>libgoogle-glog-dev</depend>
     <depend>libgflags-dev</depend>
     <depend>libopencv-dev</depend>

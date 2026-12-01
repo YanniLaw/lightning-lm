@@ -19,6 +19,7 @@
 #include "core/descriptor/descriptor_factory.h"
 #include "core/optimization/optimizer_factory.h"
 #include "utils/thread_pool.h"
+#include "utils/tic_toc.h"
 
 namespace lightning {
 namespace {
@@ -161,7 +162,9 @@ bool PoseGraph::Init(const std::string& yaml_path) {
         loop_closing_.SetOptions(loop_options);
         loop_closing_.SetDescriptor(std::move(descriptor));
         LOG(INFO) << "loop descriptor: " << loop_options.descriptor_type_;
+    }
 
+    if (IsOptimizationEnabled()) {
         optimizer_ = CreateGraphOptimizer(options_.optimizer_type_);
         if (!optimizer_) {
             LOG(ERROR) << "Failed to create graph optimizer";
@@ -186,6 +189,10 @@ bool PoseGraph::Init(const std::string& yaml_path) {
     initialized_ = true;
     accepting_.store(true);
     return true;
+}
+
+bool PoseGraph::IsOptimizationEnabled() const {
+    return options_.enable_loop_closing_ || options_.with_height_;
 }
 
 Keyframe::Ptr PoseGraph::AddKeyframe(const LIOResult& result) {
@@ -226,60 +233,72 @@ Keyframe::Ptr PoseGraph::AddKeyframe(const LIOResult& result) {
     return keyframe;
 }
 
-std::vector<KeyframeMapEntry> PoseGraph::GetMapSnapshot() const {
+std::vector<MapKeyframe> PoseGraph::GetMapKeyframes() const {
     std::lock_guard<std::mutex> graph_lock(graph_mutex_);
+    return CopyMapKeyframes();
+}
 
-    const auto& committed_keyframes = keyframes_.GetAll();
+std::optional<MapSnapshot> PoseGraph::GetMapSnapshotIfChanged(
+    std::uint64_t last_version) const {
+  std::lock_guard<std::mutex> lock(graph_mutex_);
+  if (graph_version_ <= last_version) {
+    return std::nullopt;
+  }
+  return MapSnapshot{graph_version_, CopyMapKeyframes()};
+}
 
-    std::vector<KeyframeMapEntry> snapshot;
-    snapshot.reserve(committed_keyframes.size());
-    for (const auto& keyframe : committed_keyframes) {
+std::vector<MapKeyframe> PoseGraph::CopyMapKeyframes() const {
+    const auto& keyframes = keyframes_.GetAll();
+
+    std::vector<MapKeyframe> map_keyframes;
+    map_keyframes.reserve(keyframes.size());
+    for (const auto& keyframe : keyframes) {
         if (!keyframe || !keyframe->GetCloud()) {
             continue;
         }
 
-        KeyframeMapEntry entry;
-        entry.id = keyframe->GetID();
-        entry.timestamp = keyframe->GetState().timestamp_;
-        entry.cloud = keyframe->GetCloud();
-        entry.lio_pose = keyframe->GetLIOPose();
-        entry.optimized_pose = keyframe->GetOptPose();
-        snapshot.emplace_back(std::move(entry));
+        MapKeyframe map_keyframe;
+        map_keyframe.id = keyframe->GetID();
+        map_keyframe.timestamp = keyframe->GetState().timestamp_;
+        map_keyframe.cloud = keyframe->GetCloud();
+        map_keyframe.lio_pose = keyframe->GetLIOPose();
+        map_keyframe.optimized_pose = keyframe->GetOptPose();
+        map_keyframes.emplace_back(std::move(map_keyframe));
     }
-    return snapshot;
+    return map_keyframes;
 }
 
-bool PoseGraph::FlushAndGetMapSnapshot(std::vector<KeyframeMapEntry>* snapshot) {
-    if (snapshot == nullptr) {
+bool PoseGraph::FlushAndGetMapKeyframes(std::vector<MapKeyframe>* keyframes) {
+    if (keyframes == nullptr) {
         return false;
     }
-    return Flush(snapshot);
+    return Flush(keyframes);
 }
 
-bool PoseGraph::Flush(std::vector<KeyframeMapEntry>* snapshot) {
+bool PoseGraph::Flush(std::vector<MapKeyframe>* keyframes) {
     if (!initialized_) {
         return false;
     }
 
     std::lock_guard<std::mutex> flush_lock(flush_mutex_);
     if (stopped_.load()) {
-        if (snapshot != nullptr) {
-            *snapshot = GetMapSnapshot();
+        if (keyframes != nullptr) {
+            *keyframes = GetMapKeyframes();
         }
         return true;
     }
 
     const auto flush_state = std::make_shared<FlushState>();
-    AddWorkItem([this, flush_state, snapshot]() {
+    AddWorkItem([this, flush_state, keyframes]() {
         // Insert the completion before any work accepted after this barrier.
         // DrainWorkQueue resumes it only after WhenDone and optimization finish.
         std::lock_guard<std::mutex> lock(work_queue_mutex_);
-        work_queue_->push_front({std::chrono::steady_clock::now(), [this, flush_state, snapshot]() {
-                                     std::vector<KeyframeMapEntry> map_snapshot;
-                                     if (snapshot != nullptr) {
-                                         map_snapshot = GetMapSnapshot();
+        work_queue_->push_front({std::chrono::steady_clock::now(), [this, flush_state, keyframes]() {
+                                     std::vector<MapKeyframe> map_keyframes;
+                                     if (keyframes != nullptr) {
+                                         map_keyframes = GetMapKeyframes();
                                      }
-                                     CompleteFlush(flush_state, std::move(map_snapshot));
+                                     CompleteFlush(flush_state, std::move(map_keyframes));
                                      return WorkItem::Result::kDoNotRunOptimization;
                                  }});
         return WorkItem::Result::kRunOptimization;
@@ -287,8 +306,8 @@ bool PoseGraph::Flush(std::vector<KeyframeMapEntry>* snapshot) {
 
     std::unique_lock<std::mutex> lock(flush_state->mutex);
     flush_state->condition.wait(lock, [&flush_state]() { return flush_state->done; });
-    if (snapshot != nullptr) {
-        *snapshot = std::move(flush_state->snapshot);
+    if (keyframes != nullptr) {
+        *keyframes = std::move(flush_state->keyframes);
     }
     return true;
 }
@@ -384,9 +403,7 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
         std::lock_guard<std::mutex> lock(graph_mutex_);
         keyframe->SetOptPose(map_from_local_ * keyframe->GetLIOPose());
         keyframes_.Add(keyframe);
-        if (!AddKeyframeToGraph(keyframe)) {
-            LOG(FATAL) << "failed to add keyframe to pose graph: " << keyframe->GetID();
-        }
+        ++graph_version_;
 
         if (options_.verbose_) {
             LOG(INFO) << "Add keyframe " << keyframe->GetID()
@@ -398,13 +415,13 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
 
         }
 
-        ++unoptimized_nodes_;
+        ++keyframes_since_last_batch_;
         data_callback = data_callback_;
         if (data_callback) {
             data_snapshot = CreateDataSnapshot(false);
         }
-        should_optimize = options_.enable_loop_closing_ &&
-                          unoptimized_nodes_ >= static_cast<std::size_t>(options_.optimize_every_n_nodes_);
+        should_optimize = IsOptimizationEnabled() &&
+                          keyframes_since_last_batch_ >= static_cast<std::size_t>(options_.optimize_every_n_nodes_);
     }
 
     if (options_.enable_loop_closing_) {
@@ -437,14 +454,16 @@ void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
 
     {
         std::lock_guard<std::mutex> lock(graph_mutex_);
-        AddLoopConstraints(result.constraints);
-        optimized = OptimizeGraph();
+        optimized = OptimizeGraph(result.constraints);
 
         loop_count = loop_constraints_.size();
         optimized_callback = optimized_callback_;
         data_callback = data_callback_;
-        if (data_callback && optimized) {
-            data_snapshot = CreateDataSnapshot(true);
+        if (optimized) {
+            ++graph_version_;
+            if (data_callback) {
+                data_snapshot = CreateDataSnapshot(true);
+            }
         }
     }
 
@@ -470,44 +489,42 @@ void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
         }
     }
 
-    unoptimized_nodes_ = 0;
+    keyframes_since_last_batch_ = 0;
 
     DrainWorkQueue();
 }
 
 void PoseGraph::CompleteFlush(const std::shared_ptr<FlushState>& flush_state,
-                              std::vector<KeyframeMapEntry> snapshot) {
+                              std::vector<MapKeyframe> keyframes) {
     {
         std::lock_guard<std::mutex> lock(flush_state->mutex);
-        flush_state->snapshot = std::move(snapshot);
+        flush_state->keyframes = std::move(keyframes);
         flush_state->done = true;
     }
     flush_state->condition.notify_all();
 }
 
-bool PoseGraph::AddKeyframeToGraph(const Keyframe::Ptr& current) {
-    if (!optimizer_) {
-        return true;
-    }
-
+bool PoseGraph::AddKeyframeToGraph(GraphOptimizer& optimizer, std::size_t index,
+                                 bool& added_constraint) {
+    const auto& all_keyframes = keyframes_.GetAll();
+    const auto& current = all_keyframes[index];
     const GraphNode node{current->GetID(), current->GetOptPose(), false};
-    if (!optimizer_->AddNode(node)) {
+    if (!optimizer.AddNode(node)) {
         LOG(ERROR) << "failed to add pose graph node: " << current->GetID();
         return false;
     }
 
-    bool added_constraint = false;
-    const std::size_t current_index = keyframes_.FindIndex(current->GetID());
-    const auto& all_keyframes = keyframes_.GetAll();
-    for (std::size_t i = 1; i < 3 && i <= current_index; ++i) {
-        const auto& last_keyframe = all_keyframes[current_index - i];
+    // Use raw LIO poses so graph rebuilds reproduce the motion measurements.
+    const SE3 current_lio_pose = current->GetLIOPose();
+    for (std::size_t offset = 1; offset <= 2 && offset <= index; ++offset) {
+        const auto& last_keyframe = all_keyframes[index - offset];
         RelativeConstraint motion;
         motion.id = next_constraint_id_++;
         motion.from_id = last_keyframe->GetID();
         motion.to_id = current->GetID();
-        motion.measurement = last_keyframe->GetLIOPose().inverse() * current->GetLIOPose();
+        motion.measurement = last_keyframe->GetLIOPose().inverse() * current_lio_pose;
         motion.information = info_motion_;
-        if (!optimizer_->AddRelativeConstraint(motion)) {
+        if (!optimizer.AddRelativeConstraint(motion)) {
             LOG(ERROR) << "failed to add motion constraint: " << motion.id;
             return false;
         }
@@ -519,24 +536,26 @@ bool PoseGraph::AddKeyframeToGraph(const Keyframe::Ptr& current) {
         height.id = next_constraint_id_++;
         height.node_id = current->GetID();
         height.information = 1.0 / (options_.height_noise_ * options_.height_noise_);
-        if (!optimizer_->AddHeightConstraint(height)) {
+        if (!optimizer.AddHeightConstraint(height)) {
             LOG(ERROR) << "failed to add height constraint: " << height.id;
             return false;
         }
         added_constraint = true;
     }
-    graph_dirty_ = graph_dirty_ || added_constraint;
     return true;
 }
 
-void PoseGraph::AddLoopConstraints(const std::vector<LoopCandidate>& constraints) {
-    if (!optimizer_) {
-        return;
-    }
-
+bool PoseGraph::AddLoopConstraints(const std::vector<LoopCandidate>& constraints) {
+    bool added_constraint = false;
     for (const auto& constraint : constraints) {
         const auto pair = std::make_pair(constraint.idx1_, constraint.idx2_);
         if (loop_pairs_.count(pair) != 0U) {
+            continue;
+        }
+        if (constraint.idx1_ == constraint.idx2_ ||
+            !keyframes_.Find(constraint.idx1_) || !keyframes_.Find(constraint.idx2_)) {
+            LOG(WARNING) << "Ignoring loop " << constraint.idx1_ << " -> "
+                         << constraint.idx2_ << " with invalid graph endpoints";
             continue;
         }
 
@@ -548,28 +567,127 @@ void PoseGraph::AddLoopConstraints(const std::vector<LoopCandidate>& constraints
         loop.information = info_loops_;
         loop.is_loop = true;
         loop.robust_delta = options_.rk_loop_th_;
+        // Keep the attempted edge if the optimizer throws while adding it.
+        loop_constraints_.push_back({loop});
         if (!optimizer_->AddRelativeConstraint(loop)) {
-            LOG(FATAL) << "failed to add loop constraint " << loop.id << " for "
-                       << loop.from_id << " -> " << loop.to_id;
+            loop_constraints_.pop_back();
+            LOG(WARNING) << "Failed to add loop constraint " << loop.id << " for "
+                         << loop.from_id << " -> " << loop.to_id;
+            continue;
         }
-        loop_constraints_.push_back(PoseGraphConstraint{loop.id, static_cast<unsigned long>(loop.from_id),
-                                                        static_cast<unsigned long>(loop.to_id), false});
         loop_pairs_.insert(pair);
-        graph_dirty_ = true;
+        added_constraint = true;
     }
+    return added_constraint;
 }
 
-bool PoseGraph::OptimizeGraph() {
-    if (!optimizer_ || !graph_dirty_) {
+std::optional<OptimizationResult> PoseGraph::TryOptimizeBatch(
+    const std::vector<LoopCandidate>& constraints) {
+  if (!optimizer_ && !RebuildOptimizer()) {
+    return std::nullopt;
+  }
+  try {
+    // Add pending nodes before adding loops that can reference them.
+    bool added_constraint = false;
+    for (std::size_t i = committed_keyframe_count_; i < keyframes_.Size(); ++i) {
+      if (!AddKeyframeToGraph(*optimizer_, i, added_constraint)) {
+        return std::nullopt;
+      }
+    }
+    const bool added_loop = AddLoopConstraints(constraints);
+    if (!added_constraint && !added_loop) {
+      return OptimizationResult{};
+    }
+    const TicToc solve_timer;
+    OptimizationResult result = optimizer_->Optimize(20);
+    const double solve_time_ms = solve_timer.toc();
+    LOG_IF(INFO, options_.verbose_)
+        << "Pose graph (" << options_.optimizer_type_ << ") solve: "
+        << solve_time_ms << " ms";
+    if (result.usable) {
+      return result;
+    }
+    LOG(ERROR) << "Pose graph batch returned an unusable result";
+  } catch (const std::exception& exception) {
+    LOG(ERROR) << "Pose graph batch failed with " << exception.what();
+  } catch (...) {
+    LOG(ERROR) << "Pose graph batch failed with an unknown exception";
+  }
+  return std::nullopt;
+}
+
+bool PoseGraph::RebuildOptimizer() {
+  try {
+    auto rebuilt = CreateGraphOptimizer(options_.optimizer_type_);
+    if (!rebuilt) {
+      LOG(ERROR) << "Failed to create a new graph optimizer for rebuilding";
+      return false;
+    }
+    // Restore the committed keyframes and inlier loops before retrying.
+    bool added_constraint = false;
+    for (std::size_t i = 0; i < committed_keyframe_count_; ++i) {
+      if (!AddKeyframeToGraph(*rebuilt, i, added_constraint)) {
+        return false;
+      }
+    }
+    for (const auto& loop : loop_constraints_) {
+      if (!loop.is_outlier && !rebuilt->AddRelativeConstraint(loop.constraint)) {
+        LOG(ERROR) << "Failed to restore loop constraint " << loop.constraint.id;
+        return false;
+      }
+    }
+    optimizer_ = std::move(rebuilt);
+    return true;
+  } catch (const std::exception& exception) {
+    LOG(ERROR) << "Failed to rebuild pose graph optimizer with "
+               << exception.what();
+  } catch (...) {
+    LOG(ERROR) << "Failed to rebuild pose graph optimizer with an unknown exception";
+  }
+  return false;
+}
+
+bool PoseGraph::OptimizeGraph(const std::vector<LoopCandidate>& constraints) {
+    const std::size_t keyframe_count = keyframes_.Size();
+    const std::size_t pending_keyframes =
+        keyframe_count - committed_keyframe_count_;
+    if (!IsOptimizationEnabled() ||
+        (pending_keyframes == 0 && constraints.empty())) {
         return false;
     }
-    const OptimizationResult result = optimizer_->Optimize(20);
-    if (!result.usable) {
-        LOG(FATAL) << "pose graph optimization failed";
+
+    const std::size_t first_loop = loop_constraints_.size();
+    auto result = TryOptimizeBatch(constraints);
+    if (!result && first_loop < loop_constraints_.size()) {
+        // Clear the new loops and allow their keyframe pairs to be matched again.
+        LOG(WARNING) << "Withdrawing " << loop_constraints_.size() - first_loop
+                     << " new loop constraints from the failed pose graph batch";
+        for (std::size_t i = first_loop; i < loop_constraints_.size(); ++i) {
+            const auto& loop = loop_constraints_[i].constraint;
+            loop_pairs_.erase({loop.from_id, loop.to_id});
+        }
+        loop_constraints_.resize(first_loop);
+        if (pending_keyframes > 0) {
+            // A failed solve can leave the optimizer partially modified.
+            optimizer_.reset();
+            result = TryOptimizeBatch({});
+        }
+    }
+    if (!result) {
+        optimizer_.reset();
+        LOG(WARNING) << "Pose graph retained " << pending_keyframes
+                     << " keyframes for a later optimization";
+        return false;
+    }
+    // A node-only batch also advances the committed keyframe count.
+    committed_keyframe_count_ = keyframe_count;
+    if (!result->usable) {
+        LOG(WARNING) << "Pose graph optimization returned an unusable result";
+        return false;
     }
 
     Keyframe::Ptr latest_optimized;
-    for (const auto& estimate : result.nodes) {
+    for (const auto& estimate : result->nodes) {
         const auto keyframe = keyframes_.Find(estimate.id);
         if (keyframe != nullptr) {
             keyframe->SetOptPose(estimate.pose);
@@ -583,12 +701,12 @@ bool PoseGraph::OptimizeGraph() {
     }
 
     std::unordered_map<std::uint64_t, bool> outlier_states;
-    outlier_states.reserve(result.loops.size());
-    for (const auto& loop : result.loops) {
+    outlier_states.reserve(result->loops.size());
+    for (const auto& loop : result->loops) {
         outlier_states.emplace(loop.id, loop.is_outlier);
     }
     for (auto& loop : loop_constraints_) {
-        const auto state = outlier_states.find(loop.id);
+        const auto state = outlier_states.find(loop.constraint.id);
         if (state != outlier_states.end()) {
             loop.is_outlier = state->second;
         }
@@ -596,16 +714,15 @@ bool PoseGraph::OptimizeGraph() {
 
     if (options_.verbose_ && !loop_constraints_.empty()) {
         const auto outlier_count = std::count_if(loop_constraints_.begin(), loop_constraints_.end(),
-                                                 [](const PoseGraphConstraint& loop) { return loop.is_outlier; });
+                                                 [](const LoopConstraint& loop) { return loop.is_outlier; });
         LOG(INFO) << "loop outliers: " << outlier_count << "/" << loop_constraints_.size();
     }
-    graph_dirty_ = false;
     return true;
 }
 
 PoseGraphDataPtr PoseGraph::CreateDataSnapshot(bool optimized) {
     auto data = std::make_shared<PoseGraphData>();
-    data->version = ++data_version_;
+    data->version = graph_version_;
     data->optimized = optimized;
     data->map_from_local = map_from_local_;
 
@@ -622,7 +739,12 @@ PoseGraphDataPtr PoseGraph::CreateDataSnapshot(bool optimized) {
         node.pose = keyframe->GetOptPose();
         data->nodes.emplace_back(std::move(node));
     }
-    data->loop_constraints = loop_constraints_;
+    data->loop_constraints.reserve(loop_constraints_.size());
+    for (const auto& [constraint, is_outlier] : loop_constraints_) {
+        data->loop_constraints.push_back({constraint.id,
+            static_cast<unsigned long>(constraint.from_id),
+            static_cast<unsigned long>(constraint.to_id), is_outlier});
+    }
     return data;
 }
 

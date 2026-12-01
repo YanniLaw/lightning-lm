@@ -5,6 +5,7 @@
 #ifndef SRC_CORE_LOOP_CLOSING_LOOP_MATCH_DATA_H_
 #define SRC_CORE_LOOP_CLOSING_LOOP_MATCH_DATA_H_
 
+#include <array>
 #include <optional>
 
 #include "common/eigen_types.h"
@@ -12,6 +13,12 @@
 #include "common/point_def.h"
 
 namespace lightning {
+
+struct LoopValidationScan {
+  unsigned long id = 0;
+  CloudConstPtr cloud;
+  Mat4f query_from_scan = Mat4f::Identity();
+};
 
 struct LoopMatchInput {
     LoopCandidate candidate;
@@ -23,6 +30,7 @@ struct LoopMatchInput {
     std::optional<Mat4f> registration_guess;
     // Map-from-query rotation when a descriptor does not estimate translation.
     std::optional<SO3> registration_rotation_guess;
+    std::array<LoopValidationScan, 2> validation_scans;
 };
 
 }  // namespace lightning

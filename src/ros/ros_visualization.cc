@@ -81,8 +81,10 @@ RosVisualization::RosVisualization(const rclcpp::Node::SharedPtr& node, double l
     grid_map_pub_ = node->create_publisher<nav_msgs::msg::OccupancyGrid>("/map", map_qos);
     ivox_map_pub_ = node->create_publisher<sensor_msgs::msg::PointCloud2>("/ivox_map", map_qos);
     local_map_pub_ = node->create_publisher<sensor_msgs::msg::PointCloud2>("/local_map", map_qos);
+    global_map_pub_ = node->create_publisher<sensor_msgs::msg::PointCloud2>(
+        "/global_map", map_qos);
     pose_graph_publish_timer_ = node->create_wall_timer(
-        std::chrono::milliseconds(100), [this]() { PublishPendingPoseGraph(); });
+        std::chrono::milliseconds(100), [this]() { PublishPoseGraphIfDue(); });
 }
 
 void RosVisualization::PublishGridMap(GridMapDataPtr map) {
@@ -94,7 +96,20 @@ void RosVisualization::PublishGridMap(GridMapDataPtr map) {
     grid_map_pub_->publish(std::move(message));
 }
 
-void RosVisualization::PublishPoseGraph(PoseGraphDataPtr data) {
+bool RosVisualization::HasGlobalMapSubscribers() const {
+  return global_map_pub_->get_subscription_count() > 0;
+}
+
+void RosVisualization::PublishGlobalMap(const PointCloudType& cloud,
+                                        double timestamp) {
+  sensor_msgs::msg::PointCloud2 message;
+  pcl::toROSMsg(cloud, message);
+  message.header.frame_id = "map";
+  message.header.stamp = ToRosTime(timestamp);
+  global_map_pub_->publish(message);
+}
+
+void RosVisualization::SetPendingPoseGraph(PoseGraphDataPtr data) {
     if (!data || data->nodes.empty()) {
         return;
     }
@@ -110,7 +125,7 @@ void RosVisualization::PublishPoseGraph(PoseGraphDataPtr data) {
     force_pose_graph_publish_ = force_pose_graph_publish_ || optimized;
 }
 
-void RosVisualization::PublishPendingPoseGraph() {
+void RosVisualization::PublishPoseGraphIfDue() {
     PoseGraphDataPtr data;
     {
         std::lock_guard<std::mutex> lock(pose_graph_mutex_);
@@ -272,6 +287,7 @@ void RosVisualization::PublishLIOData(const LIOData& data, const SE3& map_from_l
         registered_cloud_pub_->publish(registered_msg);
     }
 
+    // Keep the scan window ready for late subscribers.
     if (data.registered_cloud && local_map_max_scans_ > 0) {
         scan_history_.push_back(data.registered_cloud);
         while (scan_history_.size() > local_map_max_scans_) {
@@ -286,7 +302,15 @@ void RosVisualization::PublishLIOData(const LIOData& data, const SE3& map_from_l
         return;
     }
 
-    if (data.ivox_map) {
+    const bool publish_ivox_map =
+        data.ivox_map && ivox_map_pub_->get_subscription_count() > 0;
+    const bool publish_local_map =
+        !scan_history_.empty() && local_map_pub_->get_subscription_count() > 0;
+    if (!publish_ivox_map && !publish_local_map) {
+        return;
+    }
+
+    if (publish_ivox_map) {
         sensor_msgs::msg::PointCloud2 ivox_map_msg;
         PointCloudType ivox_map;
         pcl::transformPointCloud(*data.ivox_map, ivox_map, map_from_local.matrix());
@@ -295,7 +319,7 @@ void RosVisualization::PublishLIOData(const LIOData& data, const SE3& map_from_l
         ivox_map_pub_->publish(ivox_map_msg);
     }
 
-    if (!scan_history_.empty()) {
+    if (publish_local_map) {
         PointCloudType local_map;
         std::size_t point_count = 0;
         for (const auto& scan : scan_history_) {

@@ -94,8 +94,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         g2p5_ = std::make_shared<g2p5::G2P5>(opt);
         g2p5_->Init(yaml_path);
 
-        if (options_.with_loop_closing_ && pose_graph_) {
-            /// 当发生回环时，触发一次重绘
+        if (pose_graph_->IsOptimizationEnabled()) {
             pose_graph_->SetOptimizedCallback([this]() { g2p5_->RedrawGlobalMap(); });
         }
 
@@ -120,6 +119,14 @@ void SlamSystem::StartSLAM(/*std::string map_name*/) {
     LOG(INFO) << "SLAM started.";
 }
 
+std::optional<MapSnapshot> SlamSystem::GetMapSnapshotIfChanged(
+    std::uint64_t last_version) const {
+  if (!pose_graph_) {
+    return std::nullopt;
+  }
+  return pose_graph_->GetMapSnapshotIfChanged(last_version);
+}
+
 void SlamSystem::SaveMap(const std::string& path) {
     std::string save_path = path;
     if (save_path.empty()) {
@@ -141,8 +148,8 @@ void SlamSystem::SaveMap(const std::string& path) {
         return;
     }
 
-    std::vector<KeyframeMapEntry> keyframes;
-    if (!pose_graph_->FlushAndGetMapSnapshot(&keyframes)) {
+    std::vector<MapKeyframe> keyframes;
+    if (!pose_graph_->FlushAndGetMapKeyframes(&keyframes)) {
         LOG(ERROR) << "pose graph flush failed; map was not saved";
         return;
     }
@@ -151,14 +158,15 @@ void SlamSystem::SaveMap(const std::string& path) {
         return;
     }
 
-    auto global_map = BuildKeyframeMap(keyframes, !options_.with_loop_closing_);
+    const bool use_lio_pose = !pose_graph_->IsOptimizationEnabled();
+    auto global_map = BuildKeyframeMap(keyframes, use_lio_pose);
 
     TiledMap::Options tm_options;
     tm_options.map_path_ = save_path;
 
     TiledMap tm(tm_options);
-    const SE3 start_pose = options_.with_loop_closing_ ? keyframes.front().optimized_pose
-                                                       : keyframes.front().lio_pose;
+    const SE3 start_pose = use_lio_pose ? keyframes.front().lio_pose
+                                        : keyframes.front().optimized_pose;
     tm.ConvertFromFullPCD(global_map, start_pose, save_path);
 
     pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map);

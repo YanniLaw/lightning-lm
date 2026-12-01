@@ -3,10 +3,12 @@
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
 
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <utility>
 
+#include "core/maps/keyframe_map.h"
 #include "io/wheel_odometry_options.h"
 #include "lightning/srv/save_map.hpp"
 #include "ros/ros_visualization.h"
@@ -166,7 +168,7 @@ bool SlamNode::Init() {
                 std::lock_guard<std::mutex> lock(map_correction_mutex_);
                 map_from_local_ = data->map_from_local;
             }
-            if (visualization_) visualization_->PublishPoseGraph(std::move(data));
+            if (visualization_) visualization_->SetPendingPoseGraph(std::move(data));
         });
     }
 
@@ -195,8 +197,8 @@ bool SlamNode::Init() {
         LOG(INFO) << "wheel odometry input enabled on " << wheel_odometry_topic;
     }
 
-    // Keep map saving independent of the serial sensor callbacks.
-    save_map_callback_group_ =
+    // Serialize map publishing and saving outside the sensor callback group.
+    map_callback_group_ =
         create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     save_map_service_ = create_service<srv::SaveMap>(
         "lightning/save_map",
@@ -210,7 +212,13 @@ bool SlamNode::Init() {
             system_->SaveMap("./data/" + request->map_id + "/");
             response->response = 0;
         },
-        rclcpp::ServicesQoS(), save_map_callback_group_);
+        rclcpp::ServicesQoS(), map_callback_group_);
+    if (visualization_) {
+        published_map_version_ = 0;
+        global_map_timer_ = create_wall_timer(
+            std::chrono::seconds(5), [this]() { PublishGlobalMapIfChanged(); },
+            map_callback_group_);
+    }
 
     system_->StartSLAM();
     LOG(INFO) << "SLAM ROS node has been created";
@@ -273,8 +281,34 @@ SE3 SlamNode::GetMapFromLocal() {
   return map_from_local_;
 }
 
+void SlamNode::PublishGlobalMapIfChanged() {
+  if (stopping_.load() || !visualization_->HasGlobalMapSubscribers()) {
+    return;
+  }
+
+  const auto snapshot =
+      system_->GetMapSnapshotIfChanged(published_map_version_);
+  if (!snapshot) {
+    return;
+  }
+
+  const auto cloud =
+      BuildKeyframeMap(snapshot->keyframes, /*use_lio_pose=*/false);
+  if (cloud->empty()) {
+    LOG(WARNING) << "global map is empty, not publishing";
+    return;
+  }
+  visualization_->PublishGlobalMap(
+      *cloud, snapshot->keyframes.back().timestamp);
+  published_map_version_ = snapshot->version;
+}
+
 void SlamNode::Stop() {
     stopping_.store(true);
+    if (global_map_timer_) {
+        global_map_timer_->cancel();
+        global_map_timer_.reset();
+    }
     if (!system_) {
         LOG(WARNING) << "System is not initialized, stopping SlamNode.";
         return;

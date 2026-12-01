@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
 
     PoseGraph::Options pose_graph_options;
     pose_graph_options.enable_loop_closing_ = false;
+    pose_graph_options.with_height_ = false;
     auto pose_graph = std::make_shared<PoseGraph>(pose_graph_options);
     if (!pose_graph->Init(FLAGS_config)) {
         return 1;

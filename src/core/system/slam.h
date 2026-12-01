@@ -7,8 +7,10 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -23,6 +25,7 @@
 #include "core/lio/lio.h"
 #include "core/lio/lio_data.h"
 #include "core/lio/lio_result.h"
+#include "core/maps/keyframe_map.h"
 #include "core/pose_graph/pose_graph.h"
 #include "core/system/sensor_dispatcher.h"
 
@@ -66,6 +69,9 @@ class SlamSystem {
 
     /// 保存地图，默认保存至./data/地图名/ 下方
     void SaveMap(const std::string& path = "");
+
+    std::optional<MapSnapshot> GetMapSnapshotIfChanged(
+        std::uint64_t last_version) const;
 
     /// 处理IMU
     void ProcessIMU(const lightning::IMUPtr& imu);

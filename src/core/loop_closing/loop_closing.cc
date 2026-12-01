@@ -11,7 +11,10 @@
 #include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/registration/ndt.h>
 
+#include <Eigen/Eigenvalues>
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <filesystem>
@@ -24,6 +27,7 @@
 #include "core/pose_graph/keyframe_collection.h"
 #include "utils/pointcloud_utils.h"
 #include "utils/thread_pool.h"
+#include "utils/tic_toc.h"
 
 namespace lightning {
 
@@ -32,6 +36,7 @@ namespace {
 struct MatchGeometry {
   double overlap_ratio = 0.0;
   double mean_squared_error = 0.0;
+  std::size_t correspondence_count = 0;
 };
 
 MatchGeometry EvaluateGeometry(const pcl::KdTreeFLANN<PointType>& tree,
@@ -39,13 +44,16 @@ MatchGeometry EvaluateGeometry(const pcl::KdTreeFLANN<PointType>& tree,
   constexpr double kOverlapSquaredDistance = 0.2 * 0.2;
   constexpr double kMaxCorrespondenceSquaredDistance = 0.5 * 0.5;
   MatchGeometry geometry;
-  std::size_t correspondence_count = 0;
   std::vector<int> indices(1);
   std::vector<float> distances(1);
   for (const auto& point : source) {
-    PointType query;
-    query.getVector3fMap() =
+    const Vec3f position =
         pose.block<3, 3>(0, 0) * point.getVector3fMap() + pose.block<3, 1>(0, 3);
+    if (!position.allFinite()) {
+      continue;
+    }
+    PointType query;
+    query.getVector3fMap() = position;
     if (tree.nearestKSearch(query, 1, indices, distances) != 1 ||
         distances[0] > kMaxCorrespondenceSquaredDistance) {
       continue;
@@ -53,15 +61,166 @@ MatchGeometry EvaluateGeometry(const pcl::KdTreeFLANN<PointType>& tree,
     const double squared_distance = distances[0];
     geometry.overlap_ratio += squared_distance <= kOverlapSquaredDistance;
     geometry.mean_squared_error += squared_distance;
-    ++correspondence_count;
+    ++geometry.correspondence_count;
   }
   // Coverage uses every source point; error uses only valid correspondences.
   geometry.overlap_ratio /= source.size();
   geometry.mean_squared_error =
-      correspondence_count > 0
-          ? geometry.mean_squared_error / correspondence_count
+      geometry.correspondence_count > 0
+          ? geometry.mean_squared_error / geometry.correspondence_count
           : std::numeric_limits<double>::infinity();
   return geometry;
+}
+
+// Fit a local wall in map coordinates. The eigenvalue ratios exclude corners
+// and lines before the normal is used for a point-to-plane distance.
+std::optional<float> WallDistance(const pcl::KdTreeFLANN<PointType>& tree,
+                                  const Vec3f& position) {
+  constexpr int kNeighbors = 10;
+  constexpr float kRadius = 0.30F;
+  PointType query;
+  query.getVector3fMap() = position;
+  std::vector<int> indices(kNeighbors);
+  std::vector<float> distances(kNeighbors);
+  if (tree.nearestKSearch(query, kNeighbors, indices, distances) != kNeighbors ||
+      distances.back() >= kRadius * kRadius) {
+    return std::nullopt;
+  }
+  Eigen::Matrix<float, 3, kNeighbors> neighbors;
+  const auto& target = *tree.getInputCloud();
+  for (int i = 0; i < kNeighbors; ++i) {
+    neighbors.col(i) = target[indices[i]].getVector3fMap();
+  }
+  const Vec3f center = neighbors.rowwise().mean();
+  neighbors.colwise() -= center;
+  const Eigen::SelfAdjointEigenSolver<Mat3f> eigen(
+      neighbors * neighbors.transpose());
+  if (eigen.info() != Eigen::Success) {
+    return std::nullopt;
+  }
+  const auto& values = eigen.eigenvalues();
+  const Vec3f normal = eigen.eigenvectors().col(0);
+  if (values[0] >= 0.1F * values[1] || values[1] <= 0.1F * values[2] ||
+      std::abs(normal.z()) >= 0.25F) {
+    return std::nullopt;
+  }
+  return std::abs(normal.dot(position - center));
+}
+
+struct WallErrors {
+  std::size_t count;
+  float initial_p90;
+  float final_p90;
+};
+
+std::optional<WallErrors> CompareWallErrors(const pcl::KdTreeFLANN<PointType>& tree,
+                                            const LoopValidationScan& scan,
+                                            const Mat4f& initial_pose,
+                                            const Mat4f& final_pose) {
+  constexpr std::size_t kSampleStride = 4;
+  constexpr std::size_t kMinWallPoints = 32;
+  const Eigen::Isometry3f initial_map_from_scan(initial_pose * scan.query_from_scan);
+  const Eigen::Isometry3f final_map_from_scan(final_pose * scan.query_from_scan);
+  std::vector<float> initial_errors, final_errors;
+  std::vector<float> x, y;
+  for (std::size_t i = 0; i < scan.cloud->size(); i += kSampleStride) {
+    const Vec3f point = (*scan.cloud)[i].getVector3fMap();
+    if (!point.allFinite()) {
+      continue;
+    }
+    const Vec3f before = initial_map_from_scan * point;
+    const auto initial_error = WallDistance(tree, before);
+    if (!initial_error) {
+      continue;
+    }
+    const Vec3f after = final_map_from_scan * point;
+    const auto final_error = WallDistance(tree, after);
+    if (!final_error) {
+      continue;
+    }
+    initial_errors.push_back(*initial_error);
+    final_errors.push_back(*final_error);
+    x.push_back(before.x());
+    y.push_back(before.y());
+  }
+  const std::size_t count = initial_errors.size();
+  if (count < kMinWallPoints) {
+    return std::nullopt;
+  }
+
+  // The middle 80% must span at least a meter in the horizontal plane.
+  // A dense corner or an isolated distant return is insufficient evidence.
+  const std::size_t low = (count - 1) / 10;
+  const std::size_t high = count - 1 - low;
+  std::sort(x.begin(), x.end());
+  std::sort(y.begin(), y.end());
+  if (std::hypot(x[high] - x[low], y[high] - y[low]) < 1.0F) {
+    return std::nullopt;
+  }
+  std::nth_element(initial_errors.begin(), initial_errors.begin() + high, initial_errors.end());
+  std::nth_element(final_errors.begin(), final_errors.begin() + high, final_errors.end());
+  return WallErrors{count, initial_errors[high], final_errors[high]};
+}
+
+bool PassesMultiScanWallCheck(const LoopMatchInput& input,
+                              const pcl::KdTreeFLANN<PointType>& tree,
+                              const Mat4f& final_pose, bool verbose) {
+  constexpr float kMaxWallErrorIncrease = 0.02F;  // Meters.
+  std::array<WallErrors, 2> errors;
+  for (std::size_t i = 0; i < input.validation_scans.size(); ++i) {
+    const auto& scan = input.validation_scans[i];
+    if (!scan.cloud) {
+      return true;
+    }
+    const auto result = CompareWallErrors(tree, scan, input.initial_source_world_pose, final_pose);
+    if (!result || result->final_p90 <= result->initial_p90 + kMaxWallErrorIncrease) {
+      return true;
+    }
+    errors[i] = *result;
+  }
+  LOG_IF(INFO, verbose)
+      << "Rejected loop " << input.candidate.idx1_ << " -> " << input.candidate.idx2_
+      << ": wall P90 (m), keyframe " << input.validation_scans[0].id
+      << " (" << errors[0].count << " points): " << errors[0].initial_p90 << " -> "
+      << errors[0].final_p90 << ", keyframe " << input.validation_scans[1].id
+      << " (" << errors[1].count << " points): " << errors[1].initial_p90 << " -> "
+      << errors[1].final_p90;
+  return false;
+}
+
+bool PassesMultiScanGeometryCheck(const LoopMatchInput& input,
+                                  const pcl::KdTreeFLANN<PointType>& tree,
+                                  const Mat4f& final_pose,
+                                  const LoopClosing::Options& options) {
+  constexpr std::size_t kMinCorrespondences = 32;
+  std::array<double, 2> rms_errors;
+  for (std::size_t i = 0; i < input.validation_scans.size(); ++i) {
+    const auto& scan = input.validation_scans[i];
+    if (!scan.cloud || scan.cloud->empty()) {
+      return true;
+    }
+    const Mat4f map_from_scan = final_pose * scan.query_from_scan;
+    const auto geometry = EvaluateGeometry(tree, *scan.cloud, map_from_scan);
+    // Use the wider correspondence radius as evidence that the scan sees the
+    // reference submap, even when its alignment exceeds the RMS limit.
+    const double coverage =
+        static_cast<double>(geometry.correspondence_count) / scan.cloud->size();
+    if (geometry.correspondence_count < kMinCorrespondences ||
+        coverage < options.min_overlap_ratio_) {
+      return true;
+    }
+    const double rmse = std::sqrt(geometry.mean_squared_error);
+    if (rmse <= options.max_registration_rmse_) {
+      return true;
+    }
+    rms_errors[i] = rmse;
+  }
+  LOG_IF(INFO, options.verbose_)
+      << "Rejected loop " << input.candidate.idx1_ << " -> " << input.candidate.idx2_
+      << ": neighboring keyframe RMS (m), " << input.validation_scans[0].id
+      << "=" << rms_errors[0] << ", " << input.validation_scans[1].id << "="
+      << rms_errors[1] << ", limit=" << options.max_registration_rmse_;
+  return false;
 }
 
 void SaveLoopClouds(const std::string& output_dir, const LoopMatchInput& input,
@@ -253,10 +412,15 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
         keyframes_since_detection_ = 0;
     }
 
+    const TicToc search_timer;
+    double search_time_ms = 0.0;
     std::vector<LoopMatchInput> inputs;
     if (descriptor_) {
         const auto cloud = BuildDescriptorCloud(current, keyframes);
         if (!cloud || cloud->empty()) {
+            const double elapsed_ms = search_timer.toc();
+            LOG(WARNING) << "descriptor cloud is empty for keyframe " << current->GetID()
+                         << ", search: " << elapsed_ms << " ms";
             return inputs;
         }
         const auto& history = keyframes.GetAll();
@@ -271,6 +435,7 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
             history[query_index + 1 - window_size]->GetID());
         const auto matches = descriptor_->DetectAndAdd(
             cloud, current->GetLIOPose(), query_id, reference_id_limit);
+        search_time_ms = search_timer.toc();
         for (const auto& match : matches) {
             auto input = BuildMatchInput(keyframes, LoopCandidate(match.reference_id, query_id));
             if (input) {
@@ -286,6 +451,7 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
         }
     } else if (!first_keyframe) {
         const auto candidates = DetectLoopCandidates(current, keyframes);
+        search_time_ms = search_timer.toc();
         inputs.reserve(candidates.size());
         for (const auto& candidate : candidates) {
             const auto input = BuildMatchInput(keyframes, candidate);
@@ -294,9 +460,9 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
             }
         }
     }
-    if (options_.verbose_ && !inputs.empty()) {
-        LOG(INFO) << "lc: get kf " << current->GetID() << " candi: " << inputs.size();
-    }
+    LOG_IF(INFO, options_.verbose_ && (descriptor_ || !first_keyframe))
+        << "lc: get kf " << current->GetID() << " candi: " << inputs.size()
+        << ", search: " << search_time_ms << " ms";
     return inputs;
 }
 
@@ -367,7 +533,8 @@ CloudConstPtr LoopClosing::BuildDescriptorCloud(
 
 std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollection& keyframes,
                                                             const LoopCandidate& candidate) const {
-    const int submap_index_range = 40;
+    constexpr int kSubmapIndexRange = 40;
+    constexpr int kSubmapStride = 4;
     const auto keyframe1 = keyframes.Find(candidate.idx1_);
     const auto keyframe2 = keyframes.Find(candidate.idx2_);
     if (keyframe1 == nullptr || keyframe2 == nullptr) {
@@ -384,7 +551,8 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
             return submap;
         }
 
-        for (int index_offset = -submap_index_range; index_offset < submap_index_range; index_offset += 4) {
+        for (int index_offset = -kSubmapIndexRange; index_offset < kSubmapIndexRange;
+             index_offset += kSubmapStride) {
             const int keyframe_index = static_cast<int>(given_index) + index_offset;
             if (keyframe_index < 0 || keyframe_index >= static_cast<int>(keyframe_list.size())) {
                 continue;
@@ -420,6 +588,9 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
     }
     const auto submap_keyframe2 = keyframe2->GetCloud();
     if (!submap_keyframe2 || submap_keyframe1->empty() || submap_keyframe2->empty()) {
+        LOG_IF(INFO, options_.verbose_)
+            << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
+            << ": empty source or target cloud";
         return std::nullopt;
     }
 
@@ -429,12 +600,29 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
     input.source_cloud = submap_keyframe2;
     input.reference_world_pose = keyframe1->GetOptPose();
     input.initial_source_world_pose = keyframe2->GetOptPose().matrix().cast<float>();
+
+    // Keep the two preceding scans disjoint from the historical NDT target.
+    const auto query_index = keyframes.FindIndex(candidate.idx2_);
+    const auto last_reference_index = keyframes.FindIndex(candidate.idx1_) +
+        (descriptor_ ? 0 : kSubmapIndexRange - kSubmapStride);
+    if (query_index >= input.validation_scans.size() &&
+        query_index - input.validation_scans.size() > last_reference_index) {
+        const SE3 query_from_local = keyframe2->GetLIOPose().inverse();
+        for (std::size_t i = 0; i < input.validation_scans.size(); ++i) {
+            const auto& scan = keyframe_list[query_index - i - 1];
+            input.validation_scans[i] = {scan->GetID(), scan->GetCloud(),
+                (query_from_local * scan->GetLIOPose()).matrix().cast<float>()};
+        }
+    }
     return input;
 }
 
 std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& input) const {
     if (!input.target_cloud || !input.source_cloud || input.target_cloud->empty() ||
         input.source_cloud->empty()) {
+        LOG_IF(INFO, options_.verbose_)
+            << "Rejected loop " << input.candidate.idx1_ << " -> " << input.candidate.idx2_
+            << ": empty source or target cloud";
         return std::nullopt;
     }
 
@@ -456,6 +644,7 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
 
     CloudPtr rough_map1;
     CloudPtr rough_map2;
+    const TicToc ndt_timer;
     for (const double resolution : resolutions) {
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.05);
@@ -473,12 +662,26 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
         target_pose = ndt.getFinalTransformation();
         ndt_score = ndt.getTransformationProbability();
         if (!target_pose.allFinite() || !std::isfinite(ndt_score)) {
+            const double elapsed_ms = ndt_timer.toc();
+            LOG_IF(INFO, options_.verbose_)
+                << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
+                << ": non-finite NDT result at resolution=" << resolution
+                << " m, score=" << ndt_score << ", NDT: " << elapsed_ms << " ms";
             return std::nullopt;
         }
     }
-    // check if the loop candidate passes the geometry checks and the NDT score threshold
-    if (!converged || ndt_score <= options_.ndt_score_th_ ||
-        !PassesGeometryChecks(input, target_pose)) {
+    const double ndt_time_ms = ndt_timer.toc();
+    LOG_IF(INFO, options_.verbose_)
+        << "Loop " << candidate.idx1_ << " -> " << candidate.idx2_
+        << ", NDT: " << ndt_time_ms << " ms";
+    if (!converged || ndt_score <= options_.ndt_score_th_) {
+        LOG_IF(INFO, options_.verbose_)
+            << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
+            << (converged ? ": NDT score did not exceed threshold" : ": NDT did not converge")
+            << ", score=" << ndt_score << ", threshold=" << options_.ndt_score_th_;
+        return std::nullopt;
+    }
+    if (!PassesGeometryChecks(input, target_pose)) {
         return std::nullopt;
     }
 
@@ -509,6 +712,11 @@ bool LoopClosing::PassesGeometryChecks(const LoopMatchInput& input, const Mat4f&
   const bool accepted = final.overlap_ratio >= options_.min_overlap_ratio_ &&
                         final_rmse <= options_.max_registration_rmse_ &&
                         gravity_direction_change_deg <= options_.max_gravity_direction_change_deg_;
+  if (accepted &&
+      (!PassesMultiScanWallCheck(input, tree, final_pose, options_.verbose_) ||
+       !PassesMultiScanGeometryCheck(input, tree, final_pose, options_))) {
+    return false;
+  }
   if (!accepted && options_.verbose_) {
     const auto initial =
         EvaluateGeometry(tree, *input.source_cloud, input.initial_source_world_pose);

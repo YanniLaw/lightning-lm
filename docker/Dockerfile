@@ -44,6 +44,7 @@ RUN apt update && apt install -y \
     python3-pip \
     python3-wheel \
     python3-setuptools \
+    ros-${ROS_DISTRO}-gtsam \
     ros-${ROS_DISTRO}-pcl-conversions \
     ros-${ROS_DISTRO}-pcl-ros \
     ros-${ROS_DISTRO}-octomap \

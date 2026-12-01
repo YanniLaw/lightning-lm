@@ -56,6 +56,8 @@ add_library(core SHARED
         core/descriptor/descriptor_factory.cc
         core/descriptor/std_descriptor.cc
         core/descriptor/scan_context_descriptor.cc
+        core/optimization/gtsam_factors.cc
+        core/optimization/gtsam_optimizer.cc
         core/optimization/miao_optimizer.cc
         core/optimization/optimizer_factory.cc
         core/pose_graph/pose_graph.cc
@@ -95,6 +97,7 @@ target_link_libraries(core
         common
         miao.core
         miao.utils
+        gtsam
 )
 
 if (LIGHTNING_WITH_ROS)
