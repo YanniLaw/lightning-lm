@@ -19,6 +19,7 @@
 #include "core/descriptor/descriptor_factory.h"
 #include "core/optimization/optimizer_factory.h"
 #include "utils/thread_pool.h"
+#include "utils/tic_toc.h"
 
 namespace lightning {
 namespace {
@@ -597,7 +598,12 @@ std::optional<OptimizationResult> PoseGraph::TryOptimizeBatch(
     if (!added_constraint && !added_loop) {
       return OptimizationResult{};
     }
+    const TicToc solve_timer;
     OptimizationResult result = optimizer_->Optimize(20);
+    const double solve_time_ms = solve_timer.toc();
+    LOG_IF(INFO, options_.verbose_)
+        << "Pose graph (" << options_.optimizer_type_ << ") solve: "
+        << solve_time_ms << " ms";
     if (result.usable) {
       return result;
     }

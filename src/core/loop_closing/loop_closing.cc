@@ -27,6 +27,7 @@
 #include "core/pose_graph/keyframe_collection.h"
 #include "utils/pointcloud_utils.h"
 #include "utils/thread_pool.h"
+#include "utils/tic_toc.h"
 
 namespace lightning {
 
@@ -411,11 +412,15 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
         keyframes_since_detection_ = 0;
     }
 
+    const TicToc search_timer;
+    double search_time_ms = 0.0;
     std::vector<LoopMatchInput> inputs;
     if (descriptor_) {
         const auto cloud = BuildDescriptorCloud(current, keyframes);
         if (!cloud || cloud->empty()) {
-            LOG(WARNING) << "descriptor cloud is empty for keyframe " << current->GetID();
+            const double elapsed_ms = search_timer.toc();
+            LOG(WARNING) << "descriptor cloud is empty for keyframe " << current->GetID()
+                         << ", search: " << elapsed_ms << " ms";
             return inputs;
         }
         const auto& history = keyframes.GetAll();
@@ -430,6 +435,7 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
             history[query_index + 1 - window_size]->GetID());
         const auto matches = descriptor_->DetectAndAdd(
             cloud, current->GetLIOPose(), query_id, reference_id_limit);
+        search_time_ms = search_timer.toc();
         for (const auto& match : matches) {
             auto input = BuildMatchInput(keyframes, LoopCandidate(match.reference_id, query_id));
             if (input) {
@@ -445,6 +451,7 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
         }
     } else if (!first_keyframe) {
         const auto candidates = DetectLoopCandidates(current, keyframes);
+        search_time_ms = search_timer.toc();
         inputs.reserve(candidates.size());
         for (const auto& candidate : candidates) {
             const auto input = BuildMatchInput(keyframes, candidate);
@@ -453,9 +460,9 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
             }
         }
     }
-    if (options_.verbose_ && !inputs.empty()) {
-        LOG(INFO) << "lc: get kf " << current->GetID() << " candi: " << inputs.size();
-    }
+    LOG_IF(INFO, options_.verbose_ && (descriptor_ || !first_keyframe))
+        << "lc: get kf " << current->GetID() << " candi: " << inputs.size()
+        << ", search: " << search_time_ms << " ms";
     return inputs;
 }
 
@@ -637,6 +644,7 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
 
     CloudPtr rough_map1;
     CloudPtr rough_map2;
+    const TicToc ndt_timer;
     for (const double resolution : resolutions) {
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.05);
@@ -654,13 +662,18 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
         target_pose = ndt.getFinalTransformation();
         ndt_score = ndt.getTransformationProbability();
         if (!target_pose.allFinite() || !std::isfinite(ndt_score)) {
+            const double elapsed_ms = ndt_timer.toc();
             LOG_IF(INFO, options_.verbose_)
                 << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
                 << ": non-finite NDT result at resolution=" << resolution
-                << " m, score=" << ndt_score;
+                << " m, score=" << ndt_score << ", NDT: " << elapsed_ms << " ms";
             return std::nullopt;
         }
     }
+    const double ndt_time_ms = ndt_timer.toc();
+    LOG_IF(INFO, options_.verbose_)
+        << "Loop " << candidate.idx1_ << " -> " << candidate.idx2_
+        << ", NDT: " << ndt_time_ms << " ms";
     if (!converged || ndt_score <= options_.ndt_score_th_) {
         LOG_IF(INFO, options_.verbose_)
             << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
