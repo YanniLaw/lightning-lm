@@ -176,28 +176,51 @@ bool SlamNode::Init() {
     const auto cloud_topic = yaml["common"]["lidar_topic"].as<std::string>();
     const auto livox_topic = yaml["common"]["livox_lidar_topic"].as<std::string>();
     const rclcpp::QoS qos(10);
+    rclcpp::SubscriptionOptions subscription_options;
 
+    imu_callback_group_ =
+        create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    subscription_options.callback_group = imu_callback_group_;
     imu_subscription_ = create_subscription<sensor_msgs::msg::Imu>(
-        imu_topic, qos, [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { HandleImu(std::move(message)); });
+        imu_topic, qos,
+        [this](sensor_msgs::msg::Imu::ConstSharedPtr message) {
+            HandleImu(std::move(message));
+        },
+        subscription_options);
+
+    // Both LiDAR subscriptions use the same point cloud preprocessor.
+    lidar_callback_group_ =
+        create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    subscription_options.callback_group = lidar_callback_group_;
     cloud_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         cloud_topic, qos,
-        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr message) { HandlePointCloud(std::move(message)); });
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr message) {
+            HandlePointCloud(std::move(message));
+        },
+        subscription_options);
     livox_subscription_ = create_subscription<livox_ros_driver2::msg::CustomMsg>(
         livox_topic, qos,
-        [this](livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) { HandleLivox(std::move(message)); });
+        [this](livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) {
+            HandleLivox(std::move(message));
+        },
+        subscription_options);
 
     if (wheel_options_.fusion_enabled) {
         const std::string wheel_odometry_topic = yaml["common"]["wheel_odom_topic"].as<std::string>();
+        wheel_odometry_callback_group_ =
+            create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        subscription_options.callback_group = wheel_odometry_callback_group_;
         wheel_odometry_subscription_ =
             create_subscription<nav_msgs::msg::Odometry>(
                 wheel_odometry_topic, rclcpp::SensorDataQoS(),
                 [this](nav_msgs::msg::Odometry::ConstSharedPtr message) {
                   HandleWheelOdometry(std::move(message));
-                });
+                },
+                subscription_options);
         LOG(INFO) << "wheel odometry input enabled on " << wheel_odometry_topic;
     }
 
-    // Serialize map publishing and saving outside the sensor callback group.
+    // Serialize map publishing and saving in their own group.
     map_callback_group_ =
         create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     save_map_service_ = create_service<srv::SaveMap>(
@@ -256,7 +279,6 @@ void SlamNode::HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr mes
 }
 
 void SlamNode::HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message) {
-  std::lock_guard<std::mutex> lock(wheel_input_mutex_);
   if (stopping_.load() || !system_ || !message) {
     return;
   }
@@ -323,7 +345,9 @@ void SlamNode::Stop() {
     LOG(INFO) << "sensor input stats: imu accepted=" << stats.accepted_imu
               << " processed=" << stats.processed_imu << ", scans accepted=" << stats.accepted_scans
               << " processed=" << stats.processed_scans << ", invalid=" << stats.rejected_invalid
-              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full;
+              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full
+              << " dropped_scans=" << stats.dropped_scans
+              << " max_scan_queue_wait_s=" << stats.max_scan_queue_wait_seconds;
     LOG(INFO) << "wheel input stats: accepted=" << stats.accepted_wheel
               << " processed=" << stats.processed_wheel
               << " dropped=" << stats.dropped_wheel

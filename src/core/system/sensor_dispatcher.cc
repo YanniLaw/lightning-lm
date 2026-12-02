@@ -4,24 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 
 #include "core/lightning_math.hpp"
 
 namespace lightning::sys {
-namespace {
-
-bool PointCloudBytes(const CloudPtr& scan, std::size_t& bytes) {
-    if (scan->points.capacity() > std::numeric_limits<std::size_t>::max() / sizeof(PointType)) {
-        return false;
-    }
-    bytes = scan->points.capacity() * sizeof(PointType);
-    return true;
-}
-
-}  // namespace
 
 SensorDispatcher::SensorDispatcher(Options options, ImuCallback imu_callback,
                                    ScanCallback scan_callback,
@@ -42,6 +30,7 @@ void SensorDispatcher::Start() {
     stop_requested_ = false;
     drain_on_stop_ = true;
     faulted_ = false;
+    scan_drops_since_drain_ = 0;
     started_ = true;
     worker_ = std::thread(&SensorDispatcher::Run, this);
 }
@@ -57,8 +46,7 @@ InputResult SensorDispatcher::AddImu(IMUPtr imu) {
     if (!started_ || stop_requested_) {
         return InputResult::NotRunning;
     }
-    if (faulted_ || imu_queue_.size() >= options_.max_imu_queue_size) {
-        faulted_ = true;
+    if (faulted_) {
         ++stats_.rejected_queue_full;
         return InputResult::QueueFull;
     }
@@ -68,6 +56,13 @@ InputResult SensorDispatcher::AddImu(IMUPtr imu) {
         return InputResult::TimeDiscontinuity;
     }
 
+    if (imu_queue_.size() >= options_.max_imu_queue_size) {
+        faulted_ = true;
+        ++stats_.rejected_queue_full;
+        LOG(ERROR) << "IMU queue full (" << imu_queue_.size()
+                   << " samples). IMU continuity lost, rejecting new IMU and LiDAR input.";
+        return InputResult::QueueFull;
+    }
     last_accepted_imu_time_ = imu->timestamp;
     imu_queue_.emplace_back(std::move(imu));
     ++stats_.accepted_imu;
@@ -83,21 +78,11 @@ InputResult SensorDispatcher::AddPointCloud(CloudPtr scan) {
         return InputResult::InvalidData;
     }
 
-    std::size_t bytes = 0;
-    if (!PointCloudBytes(scan, bytes) || bytes > options_.max_point_cloud_bytes) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        faulted_ = true;
-        ++stats_.rejected_queue_full;
-        return InputResult::QueueFull;
-    }
-
     std::lock_guard<std::mutex> lock(mutex_);
     if (!started_ || stop_requested_) {
         return InputResult::NotRunning;
     }
-    if (faulted_ || scan_queue_.size() >= options_.max_scan_queue_size ||
-        bytes > options_.max_point_cloud_bytes - queued_point_cloud_bytes_) {
-        faulted_ = true;
+    if (faulted_) {
         ++stats_.rejected_queue_full;
         return InputResult::QueueFull;
     }
@@ -108,12 +93,36 @@ InputResult SensorDispatcher::AddPointCloud(CloudPtr scan) {
         return InputResult::TimeDiscontinuity;
     }
 
-    PendingScan pending;
-    pending.data = std::move(scan);
-    pending.bytes = bytes;
+    const auto record_drop = [&](const char* reason) {
+        if (scan_drops_since_drain_ == 0) {
+            LOG(WARNING) << "LiDAR queue overload (" << reason
+                         << "): queued_scans=" << scan_queue_.size() << "/" << options_.max_scan_queue_size
+                         << ", queued_bytes=" << queued_point_cloud_bytes_ << "/" << options_.max_point_cloud_bytes
+                         << ", oldest_wait_s=" << OldestScanWaitSecondsLocked()
+                         << ", incoming_capacity_points=" << scan->points.capacity();
+        }
+        ++scan_drops_since_drain_;
+    };
+    // Check whether the new scan fits by itself before evicting anything.
+    if (options_.max_scan_queue_size == 0 ||
+        scan->points.capacity() > options_.max_point_cloud_bytes / sizeof(PointType)) {
+        record_drop(options_.max_scan_queue_size == 0 ? "zero scan capacity"
+                                                      : "single scan exceeds byte limit");
+        ++stats_.rejected_queue_full;
+        return InputResult::QueueFull;
+    }
+    const std::size_t bytes = scan->points.capacity() * sizeof(PointType);
+    while (scan_queue_.size() >= options_.max_scan_queue_size ||
+           bytes > options_.max_point_cloud_bytes - queued_point_cloud_bytes_) {
+        record_drop(scan_queue_.size() >= options_.max_scan_queue_size ? "scan count limit"
+                                                                       : "queued byte limit");
+        PopScanLocked();
+        ++stats_.dropped_scans;
+    }
+
+    scan_queue_.push_back({std::move(scan), bytes, std::chrono::steady_clock::now()});
     last_accepted_scan_time_ = timestamp;
     queued_point_cloud_bytes_ += bytes;
-    scan_queue_.emplace_back(std::move(pending));
     ++stats_.accepted_scans;
     stats_.peak_scan_queue_size = std::max(stats_.peak_scan_queue_size, scan_queue_.size());
     stats_.peak_point_cloud_bytes = std::max(stats_.peak_point_cloud_bytes, queued_point_cloud_bytes_);
@@ -228,15 +237,28 @@ bool SensorDispatcher::SelectTaskLocked(Task& task) {
 
     if (!scan_queue_.empty() && last_processed_imu_time_ >=
                                     math::ToSec(scan_queue_.front().data->header.stamp)) {
-        const PendingScan& scan = scan_queue_.front();
         task.type = TaskType::kScan;
-        task.scan = scan.data;
-        queued_point_cloud_bytes_ -= scan.bytes;
-        scan_queue_.pop_front();
+        task.scan = PopScanLocked();
         return true;
     }
 
     return false;
+}
+
+double SensorDispatcher::OldestScanWaitSecondsLocked() const {
+    if (scan_queue_.empty()) return 0.0;
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - scan_queue_.front().queued_at).count();
+}
+
+CloudPtr SensorDispatcher::PopScanLocked() {
+    stats_.max_scan_queue_wait_seconds =
+        std::max(stats_.max_scan_queue_wait_seconds, OldestScanWaitSecondsLocked());
+    auto& oldest = scan_queue_.front();
+    CloudPtr scan = std::move(oldest.data);
+    queued_point_cloud_bytes_ -= oldest.bytes;
+    scan_queue_.pop_front();
+    return scan;
 }
 
 void SensorDispatcher::CancelQueuedWorkLocked() {
@@ -291,6 +313,12 @@ void SensorDispatcher::Run() {
               }
               std::lock_guard<std::mutex> lock(mutex_);
               ++stats_.processed_scans;
+              if (scan_drops_since_drain_ > 0 && scan_queue_.empty() &&
+                  !faulted_ && !stop_requested_) {
+                  LOG(INFO) << "LiDAR queue drained after overload: discarded_scans="
+                            << scan_drops_since_drain_;
+                  scan_drops_since_drain_ = 0;
+              }
             }
         } catch (const std::exception& exception) {
             LOG(ERROR) << "sensor dispatcher callback failed: " << exception.what();
