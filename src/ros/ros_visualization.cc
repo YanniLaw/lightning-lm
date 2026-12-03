@@ -13,20 +13,25 @@
 namespace lightning::ros {
 namespace {
 
+geometry_msgs::msg::Pose ToPoseMessage(const SE3& pose) {
+    geometry_msgs::msg::Pose message;
+    const auto& translation = pose.translation();
+    const auto quaternion = pose.unit_quaternion();
+    message.position.x = translation.x();
+    message.position.y = translation.y();
+    message.position.z = translation.z();
+    message.orientation.x = quaternion.x();
+    message.orientation.y = quaternion.y();
+    message.orientation.z = quaternion.z();
+    message.orientation.w = quaternion.w();
+    return message;
+}
+
 geometry_msgs::msg::PoseStamped ToPoseStamped(const SE3& pose, double timestamp) {
     geometry_msgs::msg::PoseStamped message;
     message.header.stamp = ToRosTime(timestamp);
     message.header.frame_id = "map";
-
-    const auto& translation = pose.translation();
-    const auto quaternion = pose.unit_quaternion();
-    message.pose.position.x = translation.x();
-    message.pose.position.y = translation.y();
-    message.pose.position.z = translation.z();
-    message.pose.orientation.x = quaternion.x();
-    message.pose.orientation.y = quaternion.y();
-    message.pose.orientation.z = quaternion.z();
-    message.pose.orientation.w = quaternion.w();
+    message.pose = ToPoseMessage(pose);
     return message;
 }
 
@@ -59,11 +64,20 @@ visualization_msgs::msg::Marker MakeDeleteMarker(const std::string& marker_names
     return marker;
 }
 
+bool PublishDue(double timestamp, std::optional<double> last_publish_time,
+                double period) {
+    // Absolute timestamps in double seconds can differ by a fraction of a microsecond.
+    constexpr double kTimestampTolerance = 1e-6;
+    return period <= 0.0 || !last_publish_time || timestamp < *last_publish_time ||
+           timestamp - *last_publish_time + kTimestampTolerance >= period;
+}
+
 }  // namespace
 
 RosVisualization::RosVisualization(const rclcpp::Node::SharedPtr& node, double local_map_publish_hz,
-                                   std::size_t local_map_max_scans)
-    : local_map_publish_period_sec_(local_map_publish_hz > 0.0 ? 1.0 / local_map_publish_hz : 0.0),
+                                   std::size_t local_map_max_scans, double path_publish_hz)
+    : path_publish_period_sec_(path_publish_hz > 0.0 ? 1.0 / path_publish_hz : 0.0),
+      local_map_publish_period_sec_(local_map_publish_hz > 0.0 ? 1.0 / local_map_publish_hz : 0.0),
       local_map_max_scans_(local_map_max_scans) {
     const rclcpp::QoS path_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     lio_path_pub_ = node->create_publisher<nav_msgs::msg::Path>("/lio_path", path_qos);
@@ -260,23 +274,32 @@ void RosVisualization::PublishPoseGraphSnapshot(const PoseGraphData& data) {
     last_node_id_marker_count_ = data.nodes.size();
 }
 
+bool RosVisualization::ShouldPublishIvox(double timestamp) const {
+    return ivox_map_pub_->get_subscription_count() > 0 &&
+           PublishDue(timestamp, last_ivox_publish_time_, local_map_publish_period_sec_);
+}
+
 void RosVisualization::PublishLIOData(const LIOData& data, const SE3& map_from_local) {
-    const rclcpp::Time stamp(ToRosTime(data.state.timestamp), RCL_ROS_TIME);
-    const auto pose_msg = ToPoseStamped(data.state.pose, data.state.timestamp);
+    const double timestamp = data.state.timestamp;
+    const auto pose_msg = ToPoseStamped(data.state.pose, timestamp);
     lio_path_.header = pose_msg.header;
     lio_path_.poses.emplace_back(pose_msg);
     constexpr std::size_t kMaxPathPoses = 1000000;
     if (lio_path_.poses.size() > kMaxPathPoses) {
         lio_path_.poses.erase(lio_path_.poses.begin(), lio_path_.poses.begin() + lio_path_.poses.size() / 2);
     }
-    auto map_path = lio_path_;
-    for (auto& pose : map_path.poses) {
-        const auto& p = pose.pose.position;
-        const auto& q = pose.pose.orientation;
-        const SE3 local_pose(Eigen::Quaterniond(q.w, q.x, q.y, q.z), Vec3d(p.x, p.y, p.z));
-        pose = ToPoseStamped(map_from_local * local_pose, ToSec(pose.header.stamp));
+    if (lio_path_pub_->get_subscription_count() > 0 &&
+        PublishDue(timestamp, last_path_publish_time_, path_publish_period_sec_)) {
+        auto map_path = lio_path_;
+        for (auto& pose : map_path.poses) {
+            const auto& p = pose.pose.position;
+            const auto& q = pose.pose.orientation;
+            const SE3 local_pose(Eigen::Quaterniond(q.w, q.x, q.y, q.z), Vec3d(p.x, p.y, p.z));
+            pose.pose = ToPoseMessage(map_from_local * local_pose);
+        }
+        lio_path_pub_->publish(std::move(map_path));
+        last_path_publish_time_ = timestamp;
     }
-    lio_path_pub_->publish(std::move(map_path));
 
     if (data.registered_cloud) {
         sensor_msgs::msg::PointCloud2 registered_msg;
@@ -295,31 +318,18 @@ void RosVisualization::PublishLIOData(const LIOData& data, const SE3& map_from_l
         }
     }
 
-    const bool map_publish_due =
-        local_map_publish_period_sec_ <= 0.0 || last_map_publish_time_.nanoseconds() == 0 ||
-        (stamp - last_map_publish_time_).seconds() >= local_map_publish_period_sec_;
-    if (!map_publish_due) {
-        return;
-    }
-
-    const bool publish_ivox_map =
-        data.ivox_map && ivox_map_pub_->get_subscription_count() > 0;
-    const bool publish_local_map =
-        !scan_history_.empty() && local_map_pub_->get_subscription_count() > 0;
-    if (!publish_ivox_map && !publish_local_map) {
-        return;
-    }
-
-    if (publish_ivox_map) {
+    if (data.ivox_map && ShouldPublishIvox(timestamp)) {
         sensor_msgs::msg::PointCloud2 ivox_map_msg;
         PointCloudType ivox_map;
         pcl::transformPointCloud(*data.ivox_map, ivox_map, map_from_local.matrix());
         pcl::toROSMsg(ivox_map, ivox_map_msg);
         ivox_map_msg.header = pose_msg.header;
         ivox_map_pub_->publish(ivox_map_msg);
+        last_ivox_publish_time_ = timestamp;
     }
 
-    if (publish_local_map) {
+    if (!scan_history_.empty() && local_map_pub_->get_subscription_count() > 0 &&
+        PublishDue(timestamp, last_local_map_publish_time_, local_map_publish_period_sec_)) {
         PointCloudType local_map;
         std::size_t point_count = 0;
         for (const auto& scan : scan_history_) {
@@ -338,8 +348,8 @@ void RosVisualization::PublishLIOData(const LIOData& data, const SE3& map_from_l
         pcl::toROSMsg(local_map, local_map_msg);
         local_map_msg.header = pose_msg.header;
         local_map_pub_->publish(local_map_msg);
+        last_local_map_publish_time_ = timestamp;
     }
-    last_map_publish_time_ = stamp;
 }
 
 }  // namespace lightning::ros

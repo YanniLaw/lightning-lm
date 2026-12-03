@@ -51,8 +51,10 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     }
 
     lio_->SetResultCallback([this](const LIOResult& result) { HandleLIOResult(result); });
-    lio_->SetPredictionCallback([this](const LIOState& state) { HandleLIOPrediction(state); });
-    lio_->SetDataCallback(lio_data_callback_);
+    if (nav_state_callback_) {
+        lio_->SetPredictionCallback([this](const LIOState& state) { HandleLIOPrediction(state); });
+    }
+    lio_->SetDataCallback(lio_data_callback_, publish_ivox_);
 
     LIOOptions lio_options;
     lio_options.usage = LIOUsage::kMapping;
@@ -350,15 +352,24 @@ void SlamSystem::ProcessWheelOdometryOnWorker(const OdomPtr& data) {
   if (lio_) lio_->AddWheelOdometry(data);
 }
 
-void SlamSystem::SetLIODataCallback(std::function<void(const LIOData&)> callback) {
+void SlamSystem::SetLIODataCallback(LIO::DataCallback callback,
+                                  LIO::IvoxPublishCheck publish_ivox) {
     lio_data_callback_ = std::move(callback);
+    publish_ivox_ = std::move(publish_ivox);
     if (lio_) {
-        lio_->SetDataCallback(lio_data_callback_);
+        lio_->SetDataCallback(lio_data_callback_, publish_ivox_);
     }
 }
 
 void SlamSystem::SetNavStateCallback(std::function<void(const NavState&)> callback) {
     nav_state_callback_ = std::move(callback);
+    if (lio_) {
+        LIO::PredictionCallback prediction;
+        if (nav_state_callback_) {
+            prediction = [this](const LIOState& state) { HandleLIOPrediction(state); };
+        }
+        lio_->SetPredictionCallback(std::move(prediction));
+    }
 }
 
 void SlamSystem::SetLIOPoseCallback(std::function<void(const LIOState&)> callback) {

@@ -141,7 +141,11 @@ bool SlamNode::Init() {
         const std::size_t max_scans = yaml["system"]["rviz_local_map_max_scans"]
                                           ? yaml["system"]["rviz_local_map_max_scans"].as<std::size_t>()
                                           : 200;
-        visualization_ = std::make_shared<RosVisualization>(shared_from_this(), publish_hz, max_scans);
+        const double path_publish_hz = yaml["system"]["rviz_path_publish_hz"]
+                                           ? yaml["system"]["rviz_path_publish_hz"].as<double>()
+                                           : 10.0;
+        visualization_ = std::make_shared<RosVisualization>(shared_from_this(), publish_hz,
+                                                            max_scans, path_publish_hz);
         system_->SetLIODataCallback([this](const LIOData& data) {
             const SE3 map_from_local = GetMapFromLocal();
             if (pose_publisher_) {
@@ -150,6 +154,8 @@ bool SlamNode::Init() {
             if (visualization_) {
                 visualization_->PublishLIOData(data, map_from_local);
             }
+        }, [this](double timestamp) {
+            return visualization_->ShouldPublishIvox(timestamp);
         });
         system_->SetGridMapCallback([this](GridMapDataPtr map) {
             if (visualization_) {
