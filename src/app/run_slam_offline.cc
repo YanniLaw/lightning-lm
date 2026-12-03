@@ -93,13 +93,17 @@ int main(int argc, char** argv) {
                              })
         .Go();
 
-    slam.SaveMap("new_map");
+    const auto save_result = slam.SaveMap("new_map");
     Timer::PrintAll();
 
     if (ui) {
         ui->Quit();
     }
 
+    if (save_result != SlamSystem::SaveMapResult::kSuccess) {
+        LOG(ERROR) << "Failed to save map, status " << static_cast<unsigned>(save_result);
+        return 1;
+    }
     LOG(INFO) << "done";
 
     return 0;

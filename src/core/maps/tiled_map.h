@@ -132,7 +132,8 @@ class TiledMap {
      * @param start_pose    地图起点
      * @return
      */
-    bool ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std::string& map_path = "./data/maps/");
+    bool ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std::string& map_path = "./data/maps/",
+                            const std::string& index_map_path = "");
 
     /// 载入地图索引文件
     bool LoadMapIndex();
@@ -205,7 +206,7 @@ class TiledMap {
     std::map<int, DynamicPolygon> GetDynamicPolygons() const { return dynamic_polygon_; }
 
     /// 存储到二进制pcd文件
-    void SaveToBin(bool only_dynamic = false);
+    bool SaveToBin(bool only_dynamic = false, const std::string& index_map_path = "");
 
     template <class T>
     void SetNewTargetForNDT(T ndt) {

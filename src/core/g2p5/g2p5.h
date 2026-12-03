@@ -9,9 +9,14 @@
 #include "common/grid_map_data.h"
 #include "common/keyframe.h"
 #include "core/g2p5/g2p5_map.h"
-#include "core/system/async_message_process.h"
+#include "core/maps/keyframe_map.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 #include <thread>
+#include <vector>
 
 namespace lightning::g2p5 {
 
@@ -21,9 +26,8 @@ namespace lightning::g2p5 {
  * g2p5 是一个2.5D地图模块，它计算从雷达中心点出发，打到障碍物部分的射线，然后进行occupancy map投影。
  * 可以很方便地将g2p5转换成opencv或者ros格式的地图进行发布和存储
  *
- * g2p5假设雷达是水平安装的。在雷达水平面以下，存在一个地面的平面（floor），地面的高度应该低于雷达安装高度
- * 这个地面参数可以动态估计，也可以事先指定
- * 比如，我们默认雷达水平面为z=0，雷达安装在1m的高度上，那么地面默认为z=-1.0
+ * 以 IMU 原点为参考，按地图的水平轴投影。地面可按帧估计，也可指定相对原点的高度。
+ * 比如 IMU 原点离地 1 m，默认地面高度为 -1.0。
  * 在地面上方一定区间内的点云才会参与栅格地图的计算，默认取 (min_floor, max_floor)
  * 之间的点云，比如地面以上的0.5至1.0米的障碍物 那么取 min_floor = 0.5, max_floor = 1.0
  *
@@ -70,19 +74,23 @@ class G2P5 {
     void Init(std::string yaml_path);
 
     /// 当地图发生改变时，可以向外发布，在这里设置它的回调
-    void SetMapUpdateCallback(MapUpdateCallback func) { map_update_cb_ = func; }
+    void SetMapUpdateCallback(MapUpdateCallback callback);
 
     /// 退出渲染器
     void Quit();
 
     /// 增加一个关键帧，该关键帧会放到关键帧队列中
     void PushKeyframe(Keyframe::Ptr kf);
+    void PushKeyframe(MapKeyframe keyframe);
 
-    /// 触发一次重绘，如果程序正在重绘过程中，再次触发会导致当前重绘过程停止
-    void RedrawGlobalMap();
+    /// Update registered poses and redraw only when the projected map changes.
+    void RedrawGlobalMap(MapSnapshot snapshot);
 
     /// 获取最新的地图
     G2P5MapPtr GetNewestMap();
+
+    /// 使用同一次位姿图快照独立绘制保存用栅格。
+    GridMapDataPtr BuildGridMap(const std::vector<MapKeyframe>& keyframes, bool use_lio_pose) const;
 
     /// 设置是否需要最快渲染速度
     bool SetParallelRendering(bool enable_parallel = false) {
@@ -90,55 +98,47 @@ class G2P5 {
         return true;
     }
 
-    /// 查看是否仍然有没绘制完的关键帧
+    /// 查看后台全图重绘是否仍在处理或等待交付
     bool IsBusy() { return is_busy_; }
 
    private:
-    /// 在已有的map上增加一些关键帧
-    bool AddKfToMap(const std::vector<Keyframe::Ptr> &kfs, G2P5MapPtr &map);
+    struct RedrawnMap {
+        std::shared_ptr<const MapSnapshot> snapshot;
+        G2P5MapPtr grid;
+    };
 
-    /// 对地图进行缩放
-    bool ResizeMap(const std::vector<Keyframe::Ptr> &kfs, G2P5MapPtr &map);
+    bool AddScanToMap(const PointCloudType& cloud, const SE3& pose, G2P5Map& map) const;
+    // Called with map_mutex_ held.
+    bool HasPendingFrames() const;
+    bool RenderNextKeyframe();
+    bool ProjectionChanged(const SE3& previous, const SE3& current) const;
 
-    /// 渲染前端的地图
-    void RenderFront(Keyframe::Ptr kf);
-
-    /// 渲染后端的地图
+    void RenderFront();
+    void RunFrontend();
     void RenderBack();
 
-    /// 3D 点云转2D scan
-    void Convert3DTo2DScan(Keyframe::Ptr kf, G2P5MapPtr &map);
-
-    /// 检测地面参数
-    bool DetectPlaneCoeffs(Keyframe::Ptr kf);
-
-    void SetWhitePoints(const std::vector<Vec2d> &ang_distance_height, Keyframe::Ptr kf, G2P5MapPtr &map);
+    Vec4d GetFloorPlane(const PointCloudType& cloud, const Mat3d& rotation) const;
 
     Options options_;
 
     std::atomic_bool parallel_render_ = false;  // 是否需要并行渲染
     std::atomic_bool is_busy_ = false;          // 是否仍有未渲染完的
-    MapUpdateCallback map_update_cb_;           // 地图更新的回调函数
     std::atomic_bool quit_flag_ = false;        // 退出标记位
 
-    std::mutex kf_mutex_;
-    std::vector<Keyframe::Ptr> all_keyframes_;  // 全部关键帧
-
-    std::mutex newest_map_mutex_;
-    G2P5MapPtr newest_map_ = nullptr;
-
-    /// 前端相关
-    std::mutex frontend_mutex_;                                         // 前端锁
-    G2P5MapPtr frontend_map_ = nullptr;                                 // 前端最新绘制的地图
-    Keyframe::Ptr frontend_current_ = nullptr;                          // 前端正在绘制的关键帧
-    sys::AsyncMessageProcess<Keyframe::Ptr> draw_frontend_map_thread_;  // 前端绘制地图的线程
-
-    /// 后端相关
-    std::thread draw_backend_map_thread_;           // 后端重绘的线程
-    std::atomic_bool backend_redraw_flag_ = false;  // 后端重绘的flag
-    G2P5MapPtr backend_map_ = nullptr;              // 正在绘制的地图
-
-    Vec4d floor_coeffs_ = Vec4d(0, 0, 1.0, 1.0);  // 地面方程参数
+    std::mutex map_mutex_;
+    std::mutex render_front_mutex_;
+    std::condition_variable render_condition_;
+    MapUpdateCallback map_update_cb_;
+    std::vector<MapKeyframe> keyframes_;
+    // A prefix of keyframes_, with the poses actually used for the active grid.
+    std::vector<std::optional<SE3>> rendered_poses_;
+    G2P5MapPtr frontend_map_;
+    std::uint64_t last_optimization_version_ = 0;
+    std::shared_ptr<const MapSnapshot> redraw_target_;
+    std::shared_ptr<const MapSnapshot> pending_redraw_;
+    std::optional<RedrawnMap> redrawn_map_;
+    std::thread draw_frontend_map_thread_;
+    std::thread draw_backend_map_thread_;
 };
 
 }  // namespace lightning::g2p5

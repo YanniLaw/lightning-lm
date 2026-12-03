@@ -9,10 +9,28 @@
 #include <opencv2/opencv.hpp>
 
 namespace lightning {
+namespace {
 
-bool TiledMap::ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std::string& map_path) {
+bool WriteTile(const std::string& path, const CloudPtr& cloud, float voxel_size) {
+  try {
+    if (pcl::io::savePCDFileBinaryCompressed(path, *math::VoxelGrid(cloud, voxel_size)) == 0) {
+      return true;
+    }
+    LOG(ERROR) << "Could not write map tile " << path;
+  } catch (const pcl::IOException& error) {
+    LOG(ERROR) << "Could not write map tile " << path << ": " << error.what();
+  }
+  return false;
+}
+
+}  // namespace
+
+bool TiledMap::ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std::string& map_path,
+                                  const std::string& index_map_path) {
     origin_.setZero();
-    assert(map != nullptr && !map->empty());
+    if (!map || map->empty()) {
+        return false;
+    }
 
     options_.map_path_ = map_path;
     func_points_.emplace_back(FunctionalPoint("start", start_pose));
@@ -27,22 +45,25 @@ bool TiledMap::ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std
         } else {
             int id = chunk_id_;
             auto new_chunk = std::make_shared<MapChunk>(id, grid, "");
+            new_chunk->AddPoint(pt);
             static_chunks_.emplace(grid, new_chunk);
             id_to_grid_.emplace(id, grid);
             chunk_id_++;
         }
     }
 
-    SaveToBin(false);
-    return true;
+    return SaveToBin(false, index_map_path);
 }
 
-void TiledMap::SaveToBin(bool only_dynamic) {
-    LOG(INFO) << "map is saved to " << options_.map_path_ << ", sz: " << static_chunks_.size();
-
+bool TiledMap::SaveToBin(bool only_dynamic, const std::string& index_map_path) {
     if (!only_dynamic) {
         /// 原点+索引
         std::ofstream fout(options_.map_path_ + "/index.txt");
+        if (!fout) {
+            LOG(ERROR) << "Cannot open map index in " << options_.map_path_;
+            return false;
+        }
+        const std::string& final_path = index_map_path.empty() ? options_.map_path_ : index_map_path;
         fout << std::setprecision(18) << origin_[0] << " " << origin_[1] << " " << origin_[2] << std::endl;
 
         for (auto& cp : static_chunks_) {
@@ -50,10 +71,12 @@ void TiledMap::SaveToBin(bool only_dynamic) {
                 continue;
             }
 
-            std::string filename = options_.map_path_ + "/" + std::to_string(cp.second->id_) + ".pcd";
-            pcl::io::savePCDFileBinaryCompressed(filename,
-                                                 *math::VoxelGrid(cp.second->cloud_, options_.voxel_size_in_chunk_));
-            fout << cp.second->id_ << " " << cp.first[0] << " " << cp.first[1] << " " << filename << std::endl;
+            const std::string filename = std::to_string(cp.second->id_) + ".pcd";
+            if (!WriteTile(options_.map_path_ + "/" + filename, cp.second->cloud_, options_.voxel_size_in_chunk_)) {
+                return false;
+            }
+            fout << cp.second->id_ << " " << cp.first[0] << " " << cp.first[1] << " " << final_path << "/"
+                 << filename << std::endl;
         }
 
         /// functional points
@@ -65,7 +88,8 @@ void TiledMap::SaveToBin(bool only_dynamic) {
                  << q.z() << " " << q.w() << std::endl;
         }
 
-        return;
+        fout.close();
+        return !fout.fail();
     }
 
     for (auto& cp : dynamic_chunks_) {
@@ -74,10 +98,12 @@ void TiledMap::SaveToBin(bool only_dynamic) {
         if (cp.second->cloud_ != nullptr && !cp.second->cloud_->empty()) {
             std::string filename = options_.map_path_ + "/" + std::to_string(cp.second->id_) + "_dyn.pcd";
             cp.second->cloud_->width = cp.second->cloud_->size();
-            pcl::io::savePCDFileBinaryCompressed(filename,
-                                                 *math::VoxelGrid(cp.second->cloud_, options_.voxel_size_in_chunk_));
+            if (!WriteTile(filename, cp.second->cloud_, options_.voxel_size_in_chunk_)) {
+                return false;
+            }
         }
     }
+    return true;
 }
 
 bool TiledMap::LoadMapIndex() {

@@ -68,7 +68,8 @@ class SlamSystem {
     void StartSLAM(/*std::string map_name*/);
 
     /// 保存地图，默认保存至./data/地图名/ 下方
-    void SaveMap(const std::string& path = "");
+    enum class SaveMapResult : std::uint32_t { kSuccess = 0, kEmpty = 3, kFailed = 5 };
+    SaveMapResult SaveMap(const std::string& path = "");
 
     std::optional<MapSnapshot> GetMapSnapshotIfChanged(
         std::uint64_t last_version) const;

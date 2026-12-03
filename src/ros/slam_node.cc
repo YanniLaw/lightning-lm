@@ -4,6 +4,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -233,13 +234,15 @@ bool SlamNode::Init() {
         "lightning/save_map",
         [this](const srv::SaveMap::Request::SharedPtr request,
                srv::SaveMap::Response::SharedPtr response) {
-            if (!system_) {
-                LOG(WARNING) << "SLAM system not exitst!";
-                response->response = -1;
+            const std::filesystem::path name(request->map_id);
+            if (!system_ || name.empty() || name != name.filename() || name == "." || name == ".." ||
+                request->map_id.find('\0') != std::string::npos) {
+                LOG(WARNING) << "Cannot save map with requested name: " << name;
+                response->response = static_cast<std::uint32_t>(SlamSystem::SaveMapResult::kFailed);
                 return;
             }
-            system_->SaveMap("./data/" + request->map_id + "/");
-            response->response = 0;
+            const auto target = std::filesystem::path("./data") / name;
+            response->response = static_cast<std::uint32_t>(system_->SaveMap(target.string()));
         },
         rclcpp::ServicesQoS(), map_callback_group_);
     if (visualization_) {
