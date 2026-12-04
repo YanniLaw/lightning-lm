@@ -384,17 +384,17 @@ void LaserMapping::NotifyLIOData(const CloudPtr& cloud, const NavState& state) {
         registered_point.z = point_in_map.z();
     }
 
-    auto ivox_map = std::make_shared<PointCloudType>();
-    const PointVector local_map_points = ivox_->GetAllPoints();
-    ivox_map->points.assign(local_map_points.begin(), local_map_points.end());
-    ivox_map->width = static_cast<uint32_t>(ivox_map->points.size());
-    ivox_map->height = 1;
-    ivox_map->is_dense = false;
-
     LIOData data;
     data.state = ToLIOState(state, p_imu_->GetLastImu());
     data.registered_cloud = std::move(registered_cloud);
-    data.ivox_map = std::move(ivox_map);
+    if (!publish_ivox_ || publish_ivox_(data.state.timestamp)) {
+        auto ivox_map = std::make_shared<PointCloudType>();
+        ivox_map->points = ivox_->GetAllPoints();
+        ivox_map->width = static_cast<uint32_t>(ivox_map->points.size());
+        ivox_map->height = 1;
+        ivox_map->is_dense = false;
+        data.ivox_map = std::move(ivox_map);
+    }
     lio_data_callback_(data);
 }
 
@@ -412,10 +412,10 @@ void LaserMapping::NotifyResult(const NavState& state,
     const CloudPtr& display_source =
         update_type == LIOUpdateType::kScanMatched ? scan_down_body_ : scan_undistort_;
     result.display_cloud = CopyCloud(display_source);
-    if (update_type == LIOUpdateType::kScanMatched) {
-        result.projected_cloud = scan_accumulator_.BuildProjectedCloud(result);
-    } else {
-        result.projected_cloud = result.cloud;
+    if (!options_.is_in_slam_mode_) {
+        result.projected_cloud = update_type == LIOUpdateType::kScanMatched
+                                     ? scan_accumulator_.BuildProjectedCloud(result)
+                                     : result.cloud;
     }
     result.keyframe_selected = keyframe_selected;
     result_callback_(result);
@@ -602,7 +602,7 @@ bool LaserMapping::Run() {
 }
 
 bool LaserMapping::AdvanceImuPrediction(const IMUPtr& imu) {
-  if (!p_imu_->IsIMUInited() || !last_prediction_imu_) {
+  if (!prediction_callback_ || !p_imu_->IsIMUInited() || !last_prediction_imu_) {
     return false;
   }
   const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
@@ -619,6 +619,9 @@ bool LaserMapping::AdvanceImuPrediction(const IMUPtr& imu) {
 }
 
 void LaserMapping::RebuildImuPrediction() {
+  if (!prediction_callback_) {
+    return;
+  }
   kf_imu_ = kf_;
   last_prediction_imu_ = p_imu_->GetLastImu();
   for (const auto& imu : imu_buffer_) {
@@ -653,11 +656,13 @@ bool LaserMapping::SelectKeyframe() {
     // 有keyframes时更新local map
     Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
 
-    LIOResult selected_result;
-    selected_result.state = ToLIOState(state_point_);
-    selected_result.cloud = CopyCloud(scan_undistort_);
-    selected_result.keyframe_selected = true;
-    scan_accumulator_.AddSelected(selected_result);
+    if (!options_.is_in_slam_mode_) {
+        LIOResult selected_result;
+        selected_result.state = state;
+        selected_result.cloud = scan_undistort_;
+        selected_result.keyframe_selected = true;
+        scan_accumulator_.AddSelected(selected_result);
+    }
 
     return true;
 }

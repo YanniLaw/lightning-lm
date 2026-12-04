@@ -44,7 +44,6 @@ class SlamNode final : public rclcpp::Node {
     PointCloudPreprocess preprocess_;
     WheelOdometryOptions wheel_options_;
     SE3 imu_from_wheel_;
-    std::mutex wheel_input_mutex_;
     std::atomic_bool stopping_ = false;
     std::shared_ptr<SlamSystem> system_;
     std::shared_ptr<ui::PangolinWindow> ui_;
@@ -53,6 +52,9 @@ class SlamNode final : public rclcpp::Node {
     std::mutex map_correction_mutex_;
     SE3 map_from_local_ = SE3();
 
+    rclcpp::CallbackGroup::SharedPtr imu_callback_group_;
+    rclcpp::CallbackGroup::SharedPtr lidar_callback_group_;
+    rclcpp::CallbackGroup::SharedPtr wheel_odometry_callback_group_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_subscription_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_subscription_;
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr livox_subscription_;

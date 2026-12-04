@@ -109,27 +109,25 @@ void PointCloudPreprocess::HandleLivox(const livox_ros_driver2::msg::CustomMsg &
             return;
         }
 
-        cloud_full_[i].x = msg.points[i].x;
-        cloud_full_[i].y = msg.points[i].y;
-        cloud_full_[i].z = msg.points[i].z;
-        cloud_full_[i].intensity = msg.points[i].reflectivity;
-
-        // Time of each point since scan start, in seconds.
-        // 这里直接将offset_time的ns时间类型转换成秒
-        cloud_full_[i].time = msg.points[i].offset_time / double(1000000000);
-
-        if (cloud_full_[i].z < height_min_ || cloud_full_[i].z > height_max_) {
+        const auto& point = msg.points[i];
+        const double squared_range = point.x * point.x + point.y * point.y + point.z * point.z;
+        if (!(squared_range > blind_ * blind_) || point.z < height_min_ || point.z > height_max_) {
             return;
         }
 
-        if ((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
-            (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
-            (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7) &&
-                (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
-                     cloud_full_[i].z * cloud_full_[i].z >
-                 (blind_ * blind_))) {
-            is_valid_pt[i] = 1;
+        const auto& previous = msg.points[i - 1];
+        if (std::abs(point.x - previous.x) <= 1e-7 && std::abs(point.y - previous.y) <= 1e-7 &&
+            std::abs(point.z - previous.z) <= 1e-7) {
+            return;
         }
+
+        auto& output = cloud_full_[i];
+        output.x = point.x;
+        output.y = point.y;
+        output.z = point.z;
+        output.intensity = point.reflectivity;
+        output.time = point.offset_time / 1e9;  // Seconds since scan start.
+        is_valid_pt[i] = 1;
 
         // }
     });

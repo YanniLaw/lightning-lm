@@ -36,6 +36,7 @@ class LIO {
     using ResultCallback = std::function<void(const LIOResult&)>;
     using PredictionCallback = std::function<void(const LIOState&)>;
     using DataCallback = std::function<void(const LIOData&)>;
+    using IvoxPublishCheck = std::function<bool(double)>;
 
     virtual ~LIO() = default;
 
@@ -43,7 +44,7 @@ class LIO {
 
     virtual void SetResultCallback(ResultCallback callback) = 0;
     virtual void SetPredictionCallback(PredictionCallback callback) = 0;
-    virtual void SetDataCallback(DataCallback callback) = 0;
+    virtual void SetDataCallback(DataCallback callback, IvoxPublishCheck publish_ivox = {}) = 0;
 
     virtual LIOInputStatus AddImu(const IMUPtr& imu) = 0;
     // Points are in the actual IMU frame; header.stamp is scan start in us.

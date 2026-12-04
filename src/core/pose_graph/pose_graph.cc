@@ -24,6 +24,11 @@
 namespace lightning {
 namespace {
 
+MapKeyframe ToMapKeyframe(const Keyframe& keyframe) {
+    return {keyframe.GetID(), keyframe.GetState().timestamp_, keyframe.GetCloud(),
+            keyframe.GetLIOPose(), keyframe.GetOptPose()};
+}
+
 bool LoadDescriptorOptions(const YAML::Node& config, LoopClosing::Options* options) {
   try {
     const YAML::Node loop_config = config ? config["loop_closing"] : YAML::Node();
@@ -257,13 +262,7 @@ std::vector<MapKeyframe> PoseGraph::CopyMapKeyframes() const {
             continue;
         }
 
-        MapKeyframe map_keyframe;
-        map_keyframe.id = keyframe->GetID();
-        map_keyframe.timestamp = keyframe->GetState().timestamp_;
-        map_keyframe.cloud = keyframe->GetCloud();
-        map_keyframe.lio_pose = keyframe->GetLIOPose();
-        map_keyframe.optimized_pose = keyframe->GetOptPose();
-        map_keyframes.emplace_back(std::move(map_keyframe));
+        map_keyframes.push_back(ToMapKeyframe(*keyframe));
     }
     return map_keyframes;
 }
@@ -422,6 +421,10 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
         }
         should_optimize = IsOptimizationEnabled() &&
                           keyframes_since_last_batch_ >= static_cast<std::size_t>(options_.optimize_every_n_nodes_);
+    }
+
+    if (keyframe_added_callback_) {
+        keyframe_added_callback_(ToMapKeyframe(*keyframe));
     }
 
     if (options_.enable_loop_closing_) {

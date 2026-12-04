@@ -73,8 +73,9 @@ class LaserMapping final : public LIO {
     void SetPredictionCallback(PredictionCallback callback) override {
         prediction_callback_ = std::move(callback);
     }
-    void SetDataCallback(DataCallback callback) override {
+    void SetDataCallback(DataCallback callback, IvoxPublishCheck publish_ivox = {}) override {
         lio_data_callback_ = std::move(callback);
+        publish_ivox_ = std::move(publish_ivox);
     }
 
     LIOInputStatus AddImu(const IMUPtr& imu) override;
@@ -135,6 +136,7 @@ class LaserMapping final : public LIO {
     bool with_zero_velocity_update_ = false;
     IMUPtr last_prediction_imu_ = nullptr;
     DataCallback lio_data_callback_;
+    IvoxPublishCheck publish_ivox_;
     ResultCallback result_callback_;
     PredictionCallback prediction_callback_;
 
