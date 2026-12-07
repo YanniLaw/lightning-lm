@@ -6,9 +6,13 @@
 
 namespace lightning {
 
-// Measures elapsed time in milliseconds from construction or the last tic().
+// Measures elapsed time in milliseconds from a steady-clock start time.
 class TicToc {
  public:
+  TicToc() = default;
+  explicit TicToc(std::chrono::steady_clock::time_point start_time)
+      : start_time_(start_time) {}
+
   void tic() { start_time_ = std::chrono::steady_clock::now(); }
 
   double toc() const {

@@ -26,7 +26,7 @@ zupt:
   velocity_variance: 0.0001 # (m/s)^2，零速观测每轴方差
 
 system:
-  with_rviz: true # 是否发布的RViz可视化话题
+  with_rviz: false # 是否发布的RViz可视化话题
   rviz_local_map_publish_hz: 2.0 # RViz累积局部地图发布频率，<=0表示每帧发布
   rviz_local_map_max_scans: 200 # RViz累积局部地图最多保留的扫描帧数
   rviz_path_publish_hz: 10.0 # RViz轨迹发布频率
@@ -35,7 +35,7 @@ system:
   with_zero_velocity_update: true # 仅轮速融合开启时生效；静止更新成功后跳过本帧雷达匹配
   with_ui: false # 是否需要3D UI
   with_2dui: false # 是否需要2D UI
-  with_g2p5: true # 是否需要栅格地图
+  with_g2p5: false # 是否需要栅格地图
   step_on_kf: false # 是否在关键帧处暂停
 
   lio_type: "aa_fasterlio"
@@ -65,7 +65,7 @@ fasterlio:
   # 空间采样退化，导致前进方向约束不足。每 2 点抽 1 点是稳定性和开销的折中。
   point_filter_num: 3 # 点云采样参数
   max_iteration: 4 # 最大迭代次数
-  filter_size_scan: 0.2 # 对scan进行的降采样
+  filter_size_scan: 0.25 # 对scan进行的降采样
   filter_size_map: 0.2
 
   ivox_grid_resolution: 0.2        # default=0.2

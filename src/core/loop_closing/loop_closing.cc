@@ -28,6 +28,7 @@
 #include "utils/pointcloud_utils.h"
 #include "utils/thread_pool.h"
 #include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning {
 
@@ -419,6 +420,7 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
         const auto cloud = BuildDescriptorCloud(current, keyframes);
         if (!cloud || cloud->empty()) {
             const double elapsed_ms = search_timer.toc();
+            Timer::RecordTime("Loop candidate search", elapsed_ms);
             LOG(WARNING) << "descriptor cloud is empty for keyframe " << current->GetID()
                          << ", search: " << elapsed_ms << " ms";
             return inputs;
@@ -459,6 +461,9 @@ std::vector<LoopMatchInput> LoopClosing::PrepareMatches(const Keyframe::Ptr& cur
                 inputs.emplace_back(*input);
             }
         }
+    }
+    if (descriptor_ || !first_keyframe) {
+        Timer::RecordTime("Loop candidate search", search_time_ms);
     }
     LOG_IF(INFO, options_.verbose_ && (descriptor_ || !first_keyframe))
         << "lc: get kf " << current->GetID() << " candi: " << inputs.size()
@@ -576,6 +581,7 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
         return submap;
     };
 
+    const TicToc submap_timer;
     CloudPtr submap_keyframe1;
     if (descriptor_) {
         // Rebuild the same causal geometry used by descriptor extraction, then
@@ -587,6 +593,7 @@ std::optional<LoopMatchInput> LoopClosing::BuildMatchInput(const KeyframeCollect
         submap_keyframe1 = build_submap(keyframe1->GetID(), true);
     }
     const auto submap_keyframe2 = keyframe2->GetCloud();
+    Timer::RecordTime("Loop submap build", submap_timer.toc());
     if (!submap_keyframe2 || submap_keyframe1->empty() || submap_keyframe2->empty()) {
         LOG_IF(INFO, options_.verbose_)
             << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
@@ -645,6 +652,11 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
     CloudPtr rough_map1;
     CloudPtr rough_map2;
     const TicToc ndt_timer;
+    const auto record_ndt_time = [&]() {
+        const double elapsed_ms = ndt_timer.toc();
+        Timer::RecordTime("Loop NDT", elapsed_ms);
+        return elapsed_ms;
+    };
     for (const double resolution : resolutions) {
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.05);
@@ -662,7 +674,7 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
         target_pose = ndt.getFinalTransformation();
         ndt_score = ndt.getTransformationProbability();
         if (!target_pose.allFinite() || !std::isfinite(ndt_score)) {
-            const double elapsed_ms = ndt_timer.toc();
+            const double elapsed_ms = record_ndt_time();
             LOG_IF(INFO, options_.verbose_)
                 << "Rejected loop " << candidate.idx1_ << " -> " << candidate.idx2_
                 << ": non-finite NDT result at resolution=" << resolution
@@ -670,7 +682,7 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
             return std::nullopt;
         }
     }
-    const double ndt_time_ms = ndt_timer.toc();
+    const double ndt_time_ms = record_ndt_time();
     LOG_IF(INFO, options_.verbose_)
         << "Loop " << candidate.idx1_ << " -> " << candidate.idx2_
         << ", NDT: " << ndt_time_ms << " ms";
@@ -681,7 +693,10 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
             << ", score=" << ndt_score << ", threshold=" << options_.ndt_score_th_;
         return std::nullopt;
     }
-    if (!PassesGeometryChecks(input, target_pose)) {
+    const TicToc verification_timer;
+    const bool passes_checks = PassesGeometryChecks(input, target_pose);
+    Timer::RecordTime("Loop geometry verification", verification_timer.toc());
+    if (!passes_checks) {
         return std::nullopt;
     }
 
@@ -691,7 +706,9 @@ std::optional<LoopCandidate> LoopClosing::ComputeMatch(const LoopMatchInput& inp
     const Vec3d translation = transformation.block<3, 1>(0, 3);
     candidate.Tij_ = input.reference_world_pose.inverse() * SE3(quaternion, translation);
     if (!options_.loop_cloud_dir_.empty()) {
+        const TicToc export_timer;
         SaveLoopClouds(options_.loop_cloud_dir_, input, target_pose);
+        Timer::RecordTime("Loop cloud export", export_timer.toc());
     }
     return candidate;
 }

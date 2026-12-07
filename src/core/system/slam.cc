@@ -7,10 +7,14 @@
 #include <pcl/io/pcd_io.h>
 #include <yaml-cpp/yaml.h>
 
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <opencv2/opencv.hpp>
+#include <stdexcept>
+#include <system_error>
 
 #include "core/g2p5/g2p5.h"
 #include "core/lio/lio_factory.h"
@@ -18,6 +22,8 @@
 #include "core/maps/keyframe_map.h"
 #include "core/maps/tiled_map.h"
 #include "io/wheel_odometry_options.h"
+#include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning {
 
@@ -50,9 +56,13 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         return false;
     }
 
-    lio_->SetResultCallback([this](const LIOResult& result) { HandleLIOResult(result); });
-    lio_->SetPredictionCallback([this](const LIOState& state) { HandleLIOPrediction(state); });
-    lio_->SetDataCallback(lio_data_callback_);
+    lio_->SetResultCallback(
+        [this](const LIOResult& result) { HandleLIOResult(result); },
+        [this] { return static_cast<bool>(scan_callback_); });
+    if (nav_state_callback_) {
+        lio_->SetPredictionCallback([this](const LIOState& state) { HandleLIOPrediction(state); });
+    }
+    lio_->SetDataCallback(lio_data_callback_, publish_ivox_);
 
     LIOOptions lio_options;
     lio_options.usage = LIOUsage::kMapping;
@@ -94,8 +104,15 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         g2p5_ = std::make_shared<g2p5::G2P5>(opt);
         g2p5_->Init(yaml_path);
 
+        pose_graph_->SetKeyframeAddedCallback([this](MapKeyframe keyframe) {
+            g2p5_->PushKeyframe(std::move(keyframe));
+        });
         if (pose_graph_->IsOptimizationEnabled()) {
-            pose_graph_->SetOptimizedCallback([this]() { g2p5_->RedrawGlobalMap(); });
+            pose_graph_->SetOptimizedCallback([this]() {
+                if (auto map = pose_graph_->GetMapSnapshotIfChanged(0)) {
+                    g2p5_->RedrawGlobalMap(std::move(*map));
+                }
+            });
         }
 
         g2p5_->SetMapUpdateCallback([this](GridMapDataPtr map) {
@@ -127,113 +144,164 @@ std::optional<MapSnapshot> SlamSystem::GetMapSnapshotIfChanged(
   return pose_graph_->GetMapSnapshotIfChanged(last_version);
 }
 
-void SlamSystem::SaveMap(const std::string& path) {
-    std::string save_path = path;
-    if (save_path.empty()) {
-        save_path = "./data/" + map_name_ + "/";
-        LOG(WARNING) << "save path is empty, using default path: " << save_path;
+namespace {
+
+namespace fs = std::filesystem;
+
+void WriteGridMap(const GridMapData& grid, const fs::path& directory) {
+  const int width = static_cast<int>(grid.width);
+  const int height = static_cast<int>(grid.height);
+  cv::Mat image(height, width, CV_8UC1);
+  for (int y = 0; y < height; ++y) {
+    auto* row = image.ptr<uchar>(height - 1 - y);
+    for (int x = 0; x < width; ++x) {
+      const auto cell = grid.cells[static_cast<std::size_t>(y) * width + x];
+      row[x] = cell == 0 ? 255 : (cell == 100 ? 0 : 128);
     }
+  }
+  if (!cv::imwrite((directory / "map.pgm").string(), image)) {
+    throw std::runtime_error("Could not write map.pgm");
+  }
 
-    LOG(INFO) << "slam map saving to " << save_path;
+  YAML::Emitter yaml;
+  yaml << YAML::BeginMap
+       << YAML::Key << "image" << YAML::Value << "map.pgm"
+       << YAML::Key << "mode" << YAML::Value << "trinary"
+       << YAML::Key << "width" << YAML::Value << grid.width
+       << YAML::Key << "height" << YAML::Value << grid.height
+       << YAML::Key << "resolution" << YAML::Value << grid.resolution
+       << YAML::Key << "origin" << YAML::Value
+       << std::vector<double>{grid.origin.x(), grid.origin.y(), 0.0}
+       << YAML::Key << "negate" << YAML::Value << 0
+       << YAML::Key << "occupied_thresh" << YAML::Value << 0.65
+       << YAML::Key << "free_thresh" << YAML::Value << 0.25 << YAML::EndMap;
+  if (!yaml.good()) {
+    throw std::runtime_error(yaml.GetLastError());
+  }
+  std::ofstream file(directory / "map.yaml");
+  file.exceptions(std::ios::badbit | std::ios::failbit);
+  file << yaml.c_str();
+  file.close();
+}
 
-    if (!std::filesystem::exists(save_path)) {
-        std::filesystem::create_directories(save_path);
-    } else {
-        std::filesystem::remove_all(save_path);
-        std::filesystem::create_directories(save_path);
+void InstallMapDirectory(const fs::path& staging, const fs::path& target) {
+  const auto backup = staging / "previous";
+  const bool has_previous = fs::exists(target);
+  if (has_previous) {
+    fs::rename(target, backup);
+  }
+  std::error_code error;
+  fs::rename(staging / "new", target, error);
+  if (error) {
+    if (has_previous) {
+      std::error_code restore_error;
+      fs::rename(backup, target, restore_error);
+      if (restore_error) {
+        LOG(ERROR) << "Could not restore previous map. Backup retained at "
+                   << backup << ": " << restore_error.message();
+      }
     }
-
-    if (!pose_graph_) {
-        LOG(ERROR) << "pose graph is not initialized, cannot save map";
-        return;
+    throw fs::filesystem_error("Could not install new map", target, error);
+  }
+  if (has_previous) {
+    fs::remove_all(backup, error);
+    if (error) {
+      LOG(WARNING) << "New map installed. Could not remove backup " << backup
+                   << ": " << error.message();
     }
+  }
+}
 
+}  // namespace
+
+SlamSystem::SaveMapResult SlamSystem::SaveMap(const std::string& path) {
+  const TicToc save_timer;
+  const auto finish_save = [&](SaveMapResult status) {
+    Timer::RecordTime("Map save", save_timer.toc());
+    return status;
+  };
+  fs::path target = path.empty() ? fs::path("./data") / map_name_ : fs::path(path);
+  if (!target.has_filename()) {
+    target = target.parent_path();
+  }
+  fs::path staging;
+  SaveMapResult result = SaveMapResult::kFailed;
+  try {
+    if (!target.has_filename() || target.filename() == "." || target.filename() == ".." ||
+        fs::is_symlink(target) || (fs::exists(target) && !fs::is_directory(target))) {
+      LOG(ERROR) << "Invalid map directory " << target;
+      return finish_save(result);
+    }
     std::vector<MapKeyframe> keyframes;
-    if (!pose_graph_->FlushAndGetMapKeyframes(&keyframes)) {
-        LOG(ERROR) << "pose graph flush failed; map was not saved";
-        return;
+    const TicToc snapshot_timer;
+    const bool has_snapshot = pose_graph_ && pose_graph_->FlushAndGetMapKeyframes(&keyframes);
+    Timer::RecordTime("Map save snapshot", snapshot_timer.toc());
+    if (!has_snapshot) {
+      LOG(ERROR) << "Could not obtain keyframes for " << target;
+      return finish_save(result);
     }
-    if (keyframes.empty()) {
-        LOG(WARNING) << "no keyframes available, map was not saved";
-        return;
-    }
-
     const bool use_lio_pose = !pose_graph_->IsOptimizationEnabled();
-    auto global_map = BuildKeyframeMap(keyframes, use_lio_pose);
-
-    TiledMap::Options tm_options;
-    tm_options.map_path_ = save_path;
-
-    TiledMap tm(tm_options);
-    const SE3 start_pose = use_lio_pose ? keyframes.front().lio_pose
-                                        : keyframes.front().optimized_pose;
-    tm.ConvertFromFullPCD(global_map, start_pose, save_path);
-
-    pcl::io::savePCDFileBinaryCompressed(save_path + "/global.pcd", *global_map);
-    LOG(INFO) << "Saved global map to " << save_path + "/global.pcd";
-    // pcl::io::savePCDFileBinaryCompressed(save_path + "/global_no_loop.pcd", *global_map_no_loop);
-    // pcl::io::savePCDFileBinaryCompressed(save_path + "/global_raw.pcd", *global_map_raw);
-
-    if (options_.with_gridmap_) {
-        auto map = g2p5_->GetNewestMap();
-        if (!map) {
-            LOG(WARNING) << "no grid map is available";
-            return;
-        }
-        auto grid = map->ToGridData();
-        const int width = static_cast<int>(grid->width);
-        const int height = static_cast<int>(grid->height);
-
-        cv::Mat nav_image(height, width, CV_8UC1);
-        for (int y = 0; y < height; ++y) {
-            const int rowStartIndex = y * width;
-            for (int x = 0; x < width; ++x) {
-                const int index = rowStartIndex + x;
-                int8_t data = grid->cells[index];
-                if (data == 0) {                                   // Free
-                    nav_image.at<uchar>(height - 1 - y, x) = 255;  // White
-                } else if (data == 100) {                          // Occupied
-                    nav_image.at<uchar>(height - 1 - y, x) = 0;    // Black
-                } else {                                           // Unknown
-                    nav_image.at<uchar>(height - 1 - y, x) = 128;  // Gray
-                }
-            }
-        }
-
-        cv::imwrite(save_path + "/map.pgm", nav_image);
-
-        /// yaml
-        std::ofstream yamlFile(save_path + "/map.yaml");
-        if (!yamlFile.is_open()) {
-            LOG(ERROR) << "failed to write map.yaml";
-            return;  // 文件打开失败
-        }
-
-        try {
-            YAML::Emitter emitter;
-            emitter << YAML::BeginMap;
-            emitter << YAML::Key << "image" << YAML::Value << "map.pgm";
-            emitter << YAML::Key << "mode" << YAML::Value << "trinary";
-            emitter << YAML::Key << "width" << YAML::Value << grid->width;
-            emitter << YAML::Key << "height" << YAML::Value << grid->height;
-            emitter << YAML::Key << "resolution" << YAML::Value << grid->resolution;
-            std::vector<double> orig{grid->origin.x(), grid->origin.y(), 0};
-            emitter << YAML::Key << "origin" << YAML::Value << orig;
-            emitter << YAML::Key << "negate" << YAML::Value << 0;
-            emitter << YAML::Key << "occupied_thresh" << YAML::Value << 0.65;
-            emitter << YAML::Key << "free_thresh" << YAML::Value << 0.25;
-
-            emitter << YAML::EndMap;
-
-            yamlFile << emitter.c_str();
-            yamlFile.close();
-        } catch (...) {
-            yamlFile.close();
-            return;
-        }
+    const TicToc cloud_timer;
+    auto cloud = BuildKeyframeMap(keyframes, use_lio_pose);
+    Timer::RecordTime("Map save 3D cloud", cloud_timer.toc());
+    if (cloud->empty()) {
+      LOG(WARNING) << "No map points to save in " << target;
+      return finish_save(SaveMapResult::kEmpty);
     }
 
-    LOG(INFO) << "map saved";
+    // All artifacts use the same frozen poses and clouds, including the grid.
+    GridMapDataPtr grid;
+    if (options_.with_gridmap_) {
+      const TicToc grid_timer;
+      grid = g2p5_->BuildGridMap(keyframes, use_lio_pose);
+      Timer::RecordTime("Map save 2D grid", grid_timer.toc());
+      if (!grid || !grid->width || !grid->height ||
+          grid->cells.size() != static_cast<std::size_t>(grid->width) * grid->height) {
+        LOG(ERROR) << "Could not build occupancy grid for " << target;
+        return finish_save(result);
+      }
+    }
+
+    const TicToc write_timer;
+    const auto parent = target.has_parent_path() ? target.parent_path() : fs::path(".");
+    fs::create_directories(parent);
+    std::string pattern = (parent / ".lightning-map-XXXXXX").string();
+    if (!mkdtemp(pattern.data())) {
+      throw std::system_error(errno, std::generic_category(), "Could not create map staging directory");
+    }
+    staging = pattern;
+    const fs::path output = staging / "new";
+    fs::create_directory(output);
+    const auto& first = keyframes.front();
+    const SE3& start_pose = use_lio_pose ? first.lio_pose : first.optimized_pose;
+    TiledMap tiles;
+    if (!tiles.ConvertFromFullPCD(cloud, start_pose, output.string(), target.string())) {
+      throw std::runtime_error("Could not write map tiles or index.txt");
+    }
+    if (pcl::io::savePCDFileBinaryCompressed((output / "global.pcd").string(), *cloud) != 0) {
+      throw std::runtime_error("Could not write global.pcd");
+    }
+    if (grid) {
+      WriteGridMap(*grid, output);
+    }
+    InstallMapDirectory(staging, target);
+    Timer::RecordTime("Map save write", write_timer.toc());
+    LOG(INFO) << "Saved map to " << target;
+    result = SaveMapResult::kSuccess;
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "Could not save map to " << target << ": " << error.what();
+  }
+
+  if (!staging.empty()) {
+    // Never remove a backup left behind by an unsuccessful restore.
+    std::error_code error;
+    fs::remove_all(staging / "new", error);
+    fs::remove(staging, error);
+    if (error) {
+      LOG(WARNING) << "Map staging directory retained at " << staging << ": " << error.message();
+    }
+  }
+  return finish_save(result);
 }
 
 void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
@@ -246,7 +314,7 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     }
 
     const InputResult result = sensor_dispatcher_->AddImu(imu);
-    if (result != InputResult::Accepted && result != InputResult::NotRunning) {
+    if (result == InputResult::InvalidData || result == InputResult::TimeDiscontinuity) {
         LOG(WARNING) << "reject IMU input: " << static_cast<int>(result);
     }
 }
@@ -261,7 +329,7 @@ bool SlamSystem::ProcessLidar(const CloudPtr& cloud) {
     }
 
     const InputResult result = sensor_dispatcher_->AddPointCloud(cloud);
-    if (result != InputResult::Accepted && result != InputResult::NotRunning) {
+    if (result == InputResult::InvalidData || result == InputResult::TimeDiscontinuity) {
         LOG(WARNING) << "reject lidar input: " << static_cast<int>(result);
     }
     return result == InputResult::Accepted;
@@ -316,9 +384,6 @@ void SlamSystem::HandleLIOResult(const LIOResult& result) {
         return;
     }
 
-    if (options_.with_gridmap_ && g2p5_) {
-        g2p5_->PushKeyframe(keyframe);
-    }
     if (keyframe_callback_) {
         keyframe_callback_(keyframe);
     }
@@ -350,15 +415,24 @@ void SlamSystem::ProcessWheelOdometryOnWorker(const OdomPtr& data) {
   if (lio_) lio_->AddWheelOdometry(data);
 }
 
-void SlamSystem::SetLIODataCallback(std::function<void(const LIOData&)> callback) {
+void SlamSystem::SetLIODataCallback(LIO::DataCallback callback,
+                                  LIO::IvoxPublishCheck publish_ivox) {
     lio_data_callback_ = std::move(callback);
+    publish_ivox_ = std::move(publish_ivox);
     if (lio_) {
-        lio_->SetDataCallback(lio_data_callback_);
+        lio_->SetDataCallback(lio_data_callback_, publish_ivox_);
     }
 }
 
 void SlamSystem::SetNavStateCallback(std::function<void(const NavState&)> callback) {
     nav_state_callback_ = std::move(callback);
+    if (lio_) {
+        LIO::PredictionCallback prediction;
+        if (nav_state_callback_) {
+            prediction = [this](const LIOState& state) { HandleLIOPrediction(state); };
+        }
+        lio_->SetPredictionCallback(std::move(prediction));
+    }
 }
 
 void SlamSystem::SetLIOPoseCallback(std::function<void(const LIOState&)> callback) {

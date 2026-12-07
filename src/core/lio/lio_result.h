@@ -36,7 +36,9 @@ struct LIOResult {
     LIOUpdateType update_type = LIOUpdateType::kPrediction;
 
     // All clouds below are in the actual IMU frame at state.timestamp.
+    // Mapping provides the full cloud for selected keyframes.
     std::shared_ptr<const PointCloudType> cloud;
+    // Optional point cloud for the display callback.
     std::shared_ptr<const PointCloudType> display_cloud;
     std::shared_ptr<const PointCloudType> projected_cloud;
 

@@ -20,9 +20,15 @@
 #include "core/optimization/optimizer_factory.h"
 #include "utils/thread_pool.h"
 #include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning {
 namespace {
+
+MapKeyframe ToMapKeyframe(const Keyframe& keyframe) {
+    return {keyframe.GetID(), keyframe.GetState().timestamp_, keyframe.GetCloud(),
+            keyframe.GetLIOPose(), keyframe.GetOptPose()};
+}
 
 bool LoadDescriptorOptions(const YAML::Node& config, LoopClosing::Options* options) {
   try {
@@ -257,13 +263,7 @@ std::vector<MapKeyframe> PoseGraph::CopyMapKeyframes() const {
             continue;
         }
 
-        MapKeyframe map_keyframe;
-        map_keyframe.id = keyframe->GetID();
-        map_keyframe.timestamp = keyframe->GetState().timestamp_;
-        map_keyframe.cloud = keyframe->GetCloud();
-        map_keyframe.lio_pose = keyframe->GetLIOPose();
-        map_keyframe.optimized_pose = keyframe->GetOptPose();
-        map_keyframes.emplace_back(std::move(map_keyframe));
+        map_keyframes.push_back(ToMapKeyframe(*keyframe));
     }
     return map_keyframes;
 }
@@ -424,6 +424,10 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
                           keyframes_since_last_batch_ >= static_cast<std::size_t>(options_.optimize_every_n_nodes_);
     }
 
+    if (keyframe_added_callback_) {
+        keyframe_added_callback_(ToMapKeyframe(*keyframe));
+    }
+
     if (options_.enable_loop_closing_) {
         // Keyframes and poses are stable within this serial work item. Keep
         // descriptor preparation outside the mutex used by map snapshots.
@@ -446,6 +450,7 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
 }
 
 void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
+    const TicToc batch_timer;
     OptimizedCallback optimized_callback;
     DataCallback data_callback;
     PoseGraphDataPtr data_snapshot;
@@ -490,6 +495,7 @@ void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
     }
 
     keyframes_since_last_batch_ = 0;
+    Timer::RecordTime("Pose graph batch", batch_timer.toc());
 
     DrainWorkQueue();
 }
@@ -601,6 +607,7 @@ std::optional<OptimizationResult> PoseGraph::TryOptimizeBatch(
     const TicToc solve_timer;
     OptimizationResult result = optimizer_->Optimize(20);
     const double solve_time_ms = solve_timer.toc();
+    Timer::RecordTime("Pose graph solve", solve_time_ms);
     LOG_IF(INFO, options_.verbose_)
         << "Pose graph (" << options_.optimizer_type_ << ") solve: "
         << solve_time_ms << " ms";

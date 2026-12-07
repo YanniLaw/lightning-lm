@@ -4,6 +4,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -14,6 +15,8 @@
 #include "ros/ros_visualization.h"
 #include "ros/sensor_bridge.h"
 #include "ros/slam_pose_publisher.h"
+#include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning::ros {
 namespace {
@@ -141,7 +144,11 @@ bool SlamNode::Init() {
         const std::size_t max_scans = yaml["system"]["rviz_local_map_max_scans"]
                                           ? yaml["system"]["rviz_local_map_max_scans"].as<std::size_t>()
                                           : 200;
-        visualization_ = std::make_shared<RosVisualization>(shared_from_this(), publish_hz, max_scans);
+        const double path_publish_hz = yaml["system"]["rviz_path_publish_hz"]
+                                           ? yaml["system"]["rviz_path_publish_hz"].as<double>()
+                                           : 10.0;
+        visualization_ = std::make_shared<RosVisualization>(shared_from_this(), publish_hz,
+                                                            max_scans, path_publish_hz);
         system_->SetLIODataCallback([this](const LIOData& data) {
             const SE3 map_from_local = GetMapFromLocal();
             if (pose_publisher_) {
@@ -150,6 +157,8 @@ bool SlamNode::Init() {
             if (visualization_) {
                 visualization_->PublishLIOData(data, map_from_local);
             }
+        }, [this](double timestamp) {
+            return visualization_->ShouldPublishIvox(timestamp);
         });
         system_->SetGridMapCallback([this](GridMapDataPtr map) {
             if (visualization_) {
@@ -176,41 +185,66 @@ bool SlamNode::Init() {
     const auto cloud_topic = yaml["common"]["lidar_topic"].as<std::string>();
     const auto livox_topic = yaml["common"]["livox_lidar_topic"].as<std::string>();
     const rclcpp::QoS qos(10);
+    rclcpp::SubscriptionOptions subscription_options;
 
+    imu_callback_group_ =
+        create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    subscription_options.callback_group = imu_callback_group_;
     imu_subscription_ = create_subscription<sensor_msgs::msg::Imu>(
-        imu_topic, qos, [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { HandleImu(std::move(message)); });
+        imu_topic, qos,
+        [this](sensor_msgs::msg::Imu::ConstSharedPtr message) {
+            HandleImu(std::move(message));
+        },
+        subscription_options);
+
+    // Both LiDAR subscriptions use the same point cloud preprocessor.
+    lidar_callback_group_ =
+        create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    subscription_options.callback_group = lidar_callback_group_;
     cloud_subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         cloud_topic, qos,
-        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr message) { HandlePointCloud(std::move(message)); });
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr message) {
+            HandlePointCloud(std::move(message));
+        },
+        subscription_options);
     livox_subscription_ = create_subscription<livox_ros_driver2::msg::CustomMsg>(
         livox_topic, qos,
-        [this](livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) { HandleLivox(std::move(message)); });
+        [this](livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) {
+            HandleLivox(std::move(message));
+        },
+        subscription_options);
 
     if (wheel_options_.fusion_enabled) {
         const std::string wheel_odometry_topic = yaml["common"]["wheel_odom_topic"].as<std::string>();
+        wheel_odometry_callback_group_ =
+            create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        subscription_options.callback_group = wheel_odometry_callback_group_;
         wheel_odometry_subscription_ =
             create_subscription<nav_msgs::msg::Odometry>(
                 wheel_odometry_topic, rclcpp::SensorDataQoS(),
                 [this](nav_msgs::msg::Odometry::ConstSharedPtr message) {
                   HandleWheelOdometry(std::move(message));
-                });
+                },
+                subscription_options);
         LOG(INFO) << "wheel odometry input enabled on " << wheel_odometry_topic;
     }
 
-    // Serialize map publishing and saving outside the sensor callback group.
+    // Serialize map publishing and saving in their own group.
     map_callback_group_ =
         create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     save_map_service_ = create_service<srv::SaveMap>(
         "lightning/save_map",
         [this](const srv::SaveMap::Request::SharedPtr request,
                srv::SaveMap::Response::SharedPtr response) {
-            if (!system_) {
-                LOG(WARNING) << "SLAM system not exitst!";
-                response->response = -1;
+            const std::filesystem::path name(request->map_id);
+            if (!system_ || name.empty() || name != name.filename() || name == "." || name == ".." ||
+                request->map_id.find('\0') != std::string::npos) {
+                LOG(WARNING) << "Cannot save map with requested name: " << name;
+                response->response = static_cast<std::uint32_t>(SlamSystem::SaveMapResult::kFailed);
                 return;
             }
-            system_->SaveMap("./data/" + request->map_id + "/");
-            response->response = 0;
+            const auto target = std::filesystem::path("./data") / name;
+            response->response = static_cast<std::uint32_t>(system_->SaveMap(target.string()));
         },
         rclcpp::ServicesQoS(), map_callback_group_);
     if (visualization_) {
@@ -249,14 +283,16 @@ void SlamNode::HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr mes
   if (stopping_.load() || !system_ || !message) {
     return;
   }
-    CloudPtr scan;
-    if (preprocess_.Process(*message, scan)) {
-      system_->ProcessLidar(scan);
-    }
+  CloudPtr scan;
+  const TicToc preprocess_timer;
+  const bool has_scan = preprocess_.Process(*message, scan);
+  Timer::RecordTime("Livox preprocessing", preprocess_timer.toc());
+  if (has_scan) {
+    system_->ProcessLidar(scan);
+  }
 }
 
 void SlamNode::HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message) {
-  std::lock_guard<std::mutex> lock(wheel_input_mutex_);
   if (stopping_.load() || !system_ || !message) {
     return;
   }
@@ -286,6 +322,7 @@ void SlamNode::PublishGlobalMapIfChanged() {
     return;
   }
 
+  const TicToc publish_timer;
   const auto snapshot =
       system_->GetMapSnapshotIfChanged(published_map_version_);
   if (!snapshot) {
@@ -301,10 +338,13 @@ void SlamNode::PublishGlobalMapIfChanged() {
   visualization_->PublishGlobalMap(
       *cloud, snapshot->keyframes.back().timestamp);
   published_map_version_ = snapshot->version;
+  Timer::RecordTime("Global map publish", publish_timer.toc());
 }
 
 void SlamNode::Stop() {
-    stopping_.store(true);
+    if (stopping_.exchange(true)) {
+        return;
+    }
     if (global_map_timer_) {
         global_map_timer_->cancel();
         global_map_timer_.reset();
@@ -323,7 +363,9 @@ void SlamNode::Stop() {
     LOG(INFO) << "sensor input stats: imu accepted=" << stats.accepted_imu
               << " processed=" << stats.processed_imu << ", scans accepted=" << stats.accepted_scans
               << " processed=" << stats.processed_scans << ", invalid=" << stats.rejected_invalid
-              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full;
+              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full
+              << " dropped_scans=" << stats.dropped_scans
+              << " max_scan_queue_wait_s=" << stats.max_scan_queue_wait_seconds;
     LOG(INFO) << "wheel input stats: accepted=" << stats.accepted_wheel
               << " processed=" << stats.processed_wheel
               << " dropped=" << stats.dropped_wheel

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <string>
@@ -26,9 +27,11 @@ namespace lightning::ros {
 class RosVisualization {
    public:
     explicit RosVisualization(const rclcpp::Node::SharedPtr& node, double local_map_publish_hz = 2.0,
-                              std::size_t local_map_max_scans = 200);
+                              std::size_t local_map_max_scans = 200,
+                              double path_publish_hz = 10.0);
 
     void PublishLIOData(const LIOData& data, const SE3& map_from_local);
+    bool ShouldPublishIvox(double timestamp) const;
     // Queues the latest full pose-graph snapshot for ROS publication.
     // Ordinary updates are rate-limited; loop-optimized snapshots are flushed
     // at the next visualization timer tick.
@@ -51,7 +54,10 @@ class RosVisualization {
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr local_map_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_pub_;
     nav_msgs::msg::Path lio_path_;  // History in the frontend's local world.
-    rclcpp::Time last_map_publish_time_{0, 0, RCL_ROS_TIME};
+    std::optional<double> last_path_publish_time_;
+    std::optional<double> last_ivox_publish_time_;
+    std::optional<double> last_local_map_publish_time_;
+    const double path_publish_period_sec_;
     const double local_map_publish_period_sec_;
     const std::size_t local_map_max_scans_;
     std::deque<std::shared_ptr<const PointCloudType>> scan_history_;

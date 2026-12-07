@@ -74,7 +74,7 @@ void LocSystem::ProcessIMU(const IMUPtr& imu) {
     }
     if (sensor_dispatcher_) {
         const InputResult result = sensor_dispatcher_->AddImu(imu);
-        if (result != InputResult::Accepted && result != InputResult::NotRunning) {
+        if (result == InputResult::InvalidData || result == InputResult::TimeDiscontinuity) {
             LOG(WARNING) << "reject IMU input: " << static_cast<int>(result);
         }
         return;
@@ -88,7 +88,7 @@ bool LocSystem::ProcessLidar(const CloudPtr& cloud) {
     }
     if (sensor_dispatcher_) {
         const InputResult result = sensor_dispatcher_->AddPointCloud(cloud);
-        if (result != InputResult::Accepted && result != InputResult::NotRunning) {
+        if (result == InputResult::InvalidData || result == InputResult::TimeDiscontinuity) {
             LOG(WARNING) << "reject lidar input: " << static_cast<int>(result);
         }
         return result == InputResult::Accepted;

@@ -8,11 +8,14 @@
 #include <pcl/ModelCoefficients.h>
 #include <pcl/sample_consensus/method_types.h>
 #include <pcl/sample_consensus/model_types.h>
+#include <array>
+#include <cmath>
+#include <iterator>
 #include <map>
-#include <pcl/filters/impl/voxel_grid.hpp>
 #include <pcl/segmentation/impl/sac_segmentation.hpp>
 #include <utility>
 
+#include "utils/tic_toc.h"
 #include "utils/timer.h"
 #include "yaml-cpp/yaml.h"
 
@@ -21,473 +24,343 @@ namespace lightning::g2p5 {
 G2P5::~G2P5() { Quit(); }
 
 void G2P5::Quit() {
-    quit_flag_ = true;
-
-    if (options_.online_mode_) {
-        draw_frontend_map_thread_.Quit();
+    {
+        UL lock(map_mutex_);
+        quit_flag_ = true;
     }
-
+    render_condition_.notify_all();
+    if (draw_frontend_map_thread_.joinable()) {
+        draw_frontend_map_thread_.join();
+    }
     if (draw_backend_map_thread_.joinable()) {
         draw_backend_map_thread_.join();
     }
 }
 
-void G2P5::PushKeyframe(Keyframe::Ptr kf) {
-    UL lock(kf_mutex_);
-    all_keyframes_.emplace_back(kf);
+void G2P5::SetMapUpdateCallback(MapUpdateCallback callback) {
+    UL lock(map_mutex_);
+    map_update_cb_ = std::move(callback);
+}
 
+void G2P5::PushKeyframe(Keyframe::Ptr keyframe) {
+    if (keyframe) {
+        PushKeyframe({keyframe->GetID(), keyframe->GetState().timestamp_,
+                      keyframe->GetCloud(), keyframe->GetLIOPose(),
+                      keyframe->GetOptPose()});
+    }
+}
+
+void G2P5::PushKeyframe(MapKeyframe keyframe) {
+    {
+        UL lock(map_mutex_);
+        if (quit_flag_ || !keyframe.cloud) {
+            return;
+        }
+        keyframes_.push_back(std::move(keyframe));
+    }
     if (options_.online_mode_) {
-        draw_frontend_map_thread_.AddMessage(kf);
+        render_condition_.notify_all();
     } else {
-        RenderFront(kf);
+        RenderFront();
     }
 }
 
-void G2P5::RenderFront(Keyframe::Ptr kf) {
-    {
-        UL lock(frontend_mutex_);
-        frontend_current_ = kf;
+bool G2P5::HasPendingFrames() const {
+    return redrawn_map_ || rendered_poses_.size() < keyframes_.size();
+}
+
+bool G2P5::RenderNextKeyframe() {
+    const auto& keyframe = keyframes_[rendered_poses_.size()];
+    if (AddScanToMap(*keyframe.cloud, keyframe.optimized_pose, *frontend_map_)) {
+        rendered_poses_.emplace_back(keyframe.optimized_pose);
+        return true;
     }
+    rendered_poses_.emplace_back(std::nullopt);
+    LOG(WARNING) << "Failed to rasterize keyframe " << keyframe.id;
+    return false;
+}
 
-    GridMapDataPtr map_data;
-    {
-        UL lock{newest_map_mutex_};
-
-        lightning::Timer::Evaluate([&]() { AddKfToMap({kf}, frontend_map_); }, "G2P5 Occupancy Mapping", false);
-        newest_map_ = frontend_map_;
-        if (map_update_cb_) {
-            map_data = newest_map_->ToGridData();
+void G2P5::RunFrontend() {
+    while (true) {
+        {
+            UL lock(map_mutex_);
+            render_condition_.wait(lock, [this] { return quit_flag_ || HasPendingFrames(); });
+            if (quit_flag_) {
+                return;
+            }
         }
-    }
-
-    /// 向外回调
-    if (map_data && map_update_cb_) {
-        map_update_cb_(std::move(map_data));
+        RenderFront();
     }
 }
 
-void G2P5::RedrawGlobalMap() { backend_redraw_flag_ = true; }
-
-void G2P5::RenderBack() {
-    while (!quit_flag_) {
-        while (!backend_redraw_flag_ && !quit_flag_) {
-            sleep(1);
+void G2P5::RenderFront() {
+    // The frontend also delivers finished redraws so grid callbacks keep their order.
+    UL render_lock(render_front_mutex_);
+    G2P5MapPtr map;
+    MapUpdateCallback callback;
+    std::size_t render_until;
+    bool changed = false;
+    {
+        UL lock(map_mutex_);
+        if (quit_flag_ || !HasPendingFrames()) {
+            return;
         }
+        if (redrawn_map_) {
+            const std::size_t previous_count = rendered_poses_.size();
+            frontend_map_ = std::move(redrawn_map_->grid);
+            rendered_poses_.clear();
+            for (const auto& keyframe : redrawn_map_->snapshot->keyframes) {
+                rendered_poses_.emplace_back(keyframe.optimized_pose);
+            }
+            // Keep already published tail frames visible across the swap.
+            while (rendered_poses_.size() < previous_count) {
+                RenderNextKeyframe();
+            }
+            redrawn_map_.reset();
+            redraw_target_.reset();
+            is_busy_ = false;
+            changed = true;
+        }
+        render_until = keyframes_.size();
+    }
 
-        if (quit_flag_) {
+    const TicToc mapping_timer;
+    // Limit each lock to one scan so graph updates can run between scans.
+    while (true) {
+        UL lock(map_mutex_);
+        if (quit_flag_ || redrawn_map_ || rendered_poses_.size() == render_until) {
             break;
         }
-
-        is_busy_ = true;
-
-        /// 后端重绘被触发
-        backend_redraw_flag_ = false;
-
-        /// 重新绘制整张地图，如果中间过程又被重绘了，则退出
-        std::vector<Keyframe::Ptr> all_keyframes;
-        {
-            UL lock(kf_mutex_);
-            all_keyframes = all_keyframes_;
-        }
-
-        if (all_keyframes.empty()) {
-            is_busy_ = false;
-            continue;
-        }
-
-        G2P5Map::Options opt;
-        opt.resolution_ = options_.grid_map_resolution_;
-        backend_map_ = std::make_shared<G2P5Map>(opt);
-        auto cur_kf = all_keyframes.begin();
-        bool abort = false;
-
-        for (; cur_kf != all_keyframes.end(); ++cur_kf) {
-            AddKfToMap({*cur_kf}, backend_map_);
-            if (backend_redraw_flag_) {
-                LOG(INFO) << "backend redraw triggered in process, abort";
-                abort = true;
-                break;
-            }
-
-            if (quit_flag_) {
-                abort = true;
-                break;
-            }
-        }
-
-        if (abort) {
-            /// 继续重绘
-            is_busy_ = false;
-            continue;
-        }
-
-        /// 绘制过程中前端可能发生了更新，要保证后端绘制和前端的一致性
-        int cur_idx = all_keyframes.back()->GetID();
-        while (true) {
-            Keyframe::Ptr frontend_kf = nullptr;
-            {
-                UL lock(frontend_mutex_);
-                frontend_kf = frontend_current_;
-            }
-
-            if (cur_idx == frontend_kf->GetID()) {
-                break;
-            }
-
-            int frontend_idx = frontend_kf->GetID();
-            std::vector<Keyframe::Ptr> kfs;
-
-            {
-                UL lock(kf_mutex_);
-                for (int i = cur_idx + 1; i <= frontend_idx; ++i) {
-                    kfs.emplace_back(all_keyframes_[i]);
-                }
-            }
-
-            AddKfToMap(kfs, backend_map_);
-            cur_idx = frontend_idx;
-        }
-
-        GridMapDataPtr map_data;
-        {
-            /// 同步前后端地图，替换newest map
-            UL lock{newest_map_mutex_};
-            frontend_map_ = backend_map_;
-            newest_map_ = frontend_map_;
-            if (map_update_cb_) {
-                map_data = newest_map_->ToGridData();
-            }
-        }
-
-        /// 向外回调
-        if (map_data && map_update_cb_) {
-            map_update_cb_(std::move(map_data));
-        }
-
-        is_busy_ = false;
+        changed |= RenderNextKeyframe();
     }
+    Timer::RecordTime("G2P5 Occupancy Mapping", mapping_timer.toc());
 
-    LOG(INFO) << "backend render quit";
+    {
+        UL lock(map_mutex_);
+        if (changed && !quit_flag_ && map_update_cb_) {
+            map = frontend_map_;
+            callback = map_update_cb_;
+        }
+    }
+    if (callback) {
+        const TicToc output_timer;
+        callback(map->ToGridData());
+        Timer::RecordTime("G2P5 grid output", output_timer.toc());
+    }
 }
 
-bool G2P5::ResizeMap(const std::vector<Keyframe::Ptr> &kfs, G2P5MapPtr &map) {
-    /// 重设地图大小
-    float init_min_x, init_min_y, init_max_x, init_max_y;
-    float min_x, min_y, max_x, max_y;
-    map->GetMinAndMax(init_min_x, init_min_y, init_max_x, init_max_y);
-    min_x = init_min_x;
-    min_y = init_min_y;
-    max_x = init_max_x;
-    max_y = init_max_y;
+bool G2P5::ProjectionChanged(const SE3& previous, const SE3& current) const {
+    const double translation =
+        (current.translation() - previous.translation()).head<2>().norm();
+    const double angle = (previous.so3().inverse() * current.so3()).log().norm();
+    const double rotation = 2.0 * options_.usable_scan_range_ * std::sin(0.5 * angle);
+    return translation + rotation > 0.5 * options_.grid_map_resolution_;
+}
 
-    /// 从后往前迭代
-    for (auto it = kfs.begin(); it != kfs.end(); ++it) {
-        if (quit_flag_) {
-            return true;
+void G2P5::RedrawGlobalMap(MapSnapshot snapshot) {
+    {
+        UL lock(map_mutex_);
+        if (quit_flag_ || snapshot.version <= last_optimization_version_ ||
+            snapshot.keyframes.size() != keyframes_.size()) {
+            return;
         }
 
-        auto kf = *it;
-        SE3 pose = kf->GetOptPose();
-        auto cloud = kf->GetCloud();
-
-        if (pose.translation().x() < min_x) {
-            min_x = pose.translation().x();
+        bool redraw = false;
+        // While a redraw is in flight, compare its prefix with the new poses.
+        // A correction back toward the active grid can still supersede that redraw.
+        for (std::size_t i = 0; i < keyframes_.size(); ++i) {
+            const auto& pose = snapshot.keyframes[i].optimized_pose;
+            if (redraw_target_ && i < redraw_target_->keyframes.size()) {
+                redraw |= ProjectionChanged(redraw_target_->keyframes[i].optimized_pose, pose);
+            } else if (i < rendered_poses_.size() && rendered_poses_[i]) {
+                redraw |= ProjectionChanged(*rendered_poses_[i], pose);
+            }
+            keyframes_[i].optimized_pose = pose;
+        }
+        last_optimization_version_ = snapshot.version;
+        if (!redraw) {
+            return;
         }
 
-        if (pose.translation().y() < min_y) {
-            min_y = pose.translation().y();
+        redraw_target_ = std::make_shared<MapSnapshot>(std::move(snapshot));
+        pending_redraw_ = redraw_target_;
+        redrawn_map_.reset();
+        is_busy_ = true;
+    }
+    render_condition_.notify_all();
+}
+
+void G2P5::RenderBack() {
+    while (true) {
+        std::shared_ptr<const MapSnapshot> snapshot;
+        {
+            UL lock(map_mutex_);
+            render_condition_.wait(lock, [this] { return quit_flag_ || pending_redraw_; });
+            if (quit_flag_) {
+                return;
+            }
+            snapshot = std::move(pending_redraw_);
         }
 
-        if (pose.translation().x() > max_x) {
-            max_x = pose.translation().x();
+        G2P5Map::Options options;
+        options.resolution_ = options_.grid_map_resolution_;
+        auto grid = std::make_shared<G2P5Map>(options);
+        bool success = true;
+        const TicToc redraw_timer;
+        for (const auto& keyframe : snapshot->keyframes) {
+            if (quit_flag_ || !AddScanToMap(*keyframe.cloud, keyframe.optimized_pose, *grid)) {
+                success = false;
+                break;
+            }
         }
+        Timer::RecordTime("G2P5 Global Redraw", redraw_timer.toc());
 
-        if (pose.translation().y() > max_y) {
-            max_y = pose.translation().y();
-        }
-
-        if (min_x > max_x || min_y > max_y) {
-            return false;
-        }
-
-        for (size_t i = 0; i < cloud->points.size(); i += 10) {
-            float range = cloud->points[i].getVector3fMap().norm();
-
-            if (range > options_.usable_scan_range_ || range <= 0.01 || std::isnan(range)) {
+        {
+            UL lock(map_mutex_);
+            if (quit_flag_ || snapshot != redraw_target_) {
                 continue;
             }
-
-            Vec3d point = pose * cloud->points[i].getVector3fMap().cast<double>();
-
-            if ((point.x() - 1) < min_x) {
-                min_x = point.x() - 1;
+            if (!success) {
+                LOG(WARNING) << "Failed to redraw grid map at graph version " << snapshot->version;
+                redraw_target_.reset();
+                is_busy_ = false;
+                continue;
             }
-            if ((point.y() - 1) < min_y) {
-                min_y = point.y() - 1;
-            }
-            if ((point.x() + 1) > max_x) {
-                max_x = point.x() + 1;
-            }
-            if ((point.y() + 1) > max_y) {
-                max_y = point.y() + 1;
-            }
+            redrawn_map_ = RedrawnMap{std::move(snapshot), std::move(grid)};
+        }
+        if (options_.online_mode_) {
+            render_condition_.notify_all();
+        } else {
+            RenderFront();
         }
     }
-
-    if (min_x > max_x || min_y > max_y) {
-        return false;
-    }
-
-    /// resize map if necessary
-    if (min_x < init_min_x || min_y < init_min_y || max_x > init_max_x || max_y > init_max_y) {
-        min_x = (min_x > init_min_x) ? init_min_x : min_x;
-        min_y = (min_y > init_min_y) ? init_min_y : min_y;
-        max_x = (max_x < init_max_x) ? init_max_x : max_x;
-        max_y = (max_y < init_max_y) ? init_max_y : max_y;
-
-        // G2P5Map owns the SubGrid geometry and aligns bounds to complete
-        // SubGrid blocks.  Keeping that alignment in one place makes the
-        // origin shift and the copied block offset exactly consistent.
-        if (!map->Resize(min_x, min_y, max_x, max_y)) {
-            return false;
-        }
-
-        // LOG(INFO) << "map resized to " << min_x << ", " << min_y << ", " << max_x << ", " << max_y;
-    }
-
-    return true;
-}
-
-bool G2P5::AddKfToMap(const std::vector<Keyframe::Ptr> &kfs, G2P5MapPtr &map) {
-    /// 如果需要，更新地图大小
-    ResizeMap(kfs, map);
-
-    for (const auto &kf : kfs) {
-        Convert3DTo2DScan(kf, map);
-    }
-
-    return true;
 }
 
 G2P5MapPtr G2P5::GetNewestMap() {
-    UL lock{newest_map_mutex_};
-    LOG(INFO) << "getting newest map";
-    if (newest_map_ == nullptr) {
-        return nullptr;
-    }
-
-    return newest_map_->MakeDeepCopy();
+    UL lock(map_mutex_);
+    return frontend_map_ && !frontend_map_->IsEmpty() ? frontend_map_->MakeDeepCopy() : nullptr;
 }
 
-void G2P5::Convert3DTo2DScan(Keyframe::Ptr kf, G2P5MapPtr &map) {
-    // 3D转2D算法
-    if (options_.esti_floor_) {
-        if (!DetectPlaneCoeffs(kf)) {
-            /// 如果动态检测失败，就用之前的参数
-            floor_coeffs_ = Vec4d(0, 0, 1, -options_.default_floor_height_);
-        } else {
-            if (options_.verbose_) {
-                LOG(INFO) << "floor coeffs: " << floor_coeffs_.transpose();
-            }
-        }
-    } else {
-        floor_coeffs_ = Vec4d(0, 0, 1, -options_.default_floor_height_);
-    }
-
-    // step 1. 计算每个方向上发出射线上的高度分布, // NOTE 转成整形的360度是有精度损失的
-    std::vector<std::map<double, double>> rays(360);               // map键值：距离-相对高度（以距离排序）
-    std::vector<Vec2d> angle_distance_height(360, Vec2d::Zero());  // 每个角度上的距离-高度值
-    std::vector<Vec3d> pts_3d;                                     /// 距离地面0.3 ～ 1.2米之间的点云，激光坐标系下
-
-    SE3 Twb = kf->GetOptPose();
-
-    double min_th = options_.min_th_floor_;
-    double max_th = options_.max_th_floor_;
-
-    /// 把激光系下的点云转到当前submap坐标系
-    auto cloud = kf->GetCloud();
-
-    CloudPtr obstacle_cloud(new PointCloudType);
-
-    /// 黑色点的处理方式：所有在障碍物范围内的都是黑色点
-    int cnt_valid = 0;
-    for (size_t i = 0; i < cloud->points.size(); ++i) {
-        const auto &pt = cloud->points[i];
-        if (quit_flag_) {
-            return;
-        }
-
-        Vec3d pc = Vec3d(pt.x, pt.y, pt.z);
-        Vec4d pn = Vec4d(pt.x, pt.y, pt.z, 1);
-
-        // 计算激光点所在角度方向以及高度
-        Vec2d p = pc.head<2>();
-        double dis = p.norm();
-
-        if (dis > options_.usable_scan_range_) {
-            continue;
-        }
-
-        double dis_floor = pn.dot(floor_coeffs_);  /// 该点到地面的距离
-        double dangle = atan2(p[1], p[0]) * constant::kRAD2DEG;
-        int angle = int(round(dangle) + 360) % 360;
-
-        if (dis_floor > min_th) {
-            if (dis_floor < max_th) {
-                // 特别矮的和特别高的都不计入
-                pts_3d.emplace_back(pc);
-
-                rays[angle].insert({dis, dis_floor});
-
-                /// 设置黑点
-                Vec3d p_world = Twb * pc;
-                map->SetHitPoint(p_world[0], p_world[1], true, dis_floor);
-
-                cnt_valid++;
-
-                obstacle_cloud->points.push_back(pt);
-            }
-        } else if (dis_floor > -min_th) {
-            // 地面附近或者地面以下
-            rays[angle].insert({dis, dis_floor});
-            cnt_valid++;
+GridMapDataPtr G2P5::BuildGridMap(const std::vector<MapKeyframe>& keyframes, bool use_lio_pose) const {
+    G2P5Map::Options options;
+    options.resolution_ = options_.grid_map_resolution_;
+    G2P5Map map(options);
+    for (const auto& keyframe : keyframes) {
+        const SE3& pose = use_lio_pose ? keyframe.lio_pose : keyframe.optimized_pose;
+        if (!keyframe.cloud || !AddScanToMap(*keyframe.cloud, pose, map)) {
+            return nullptr;
         }
     }
-
-    // if (options_.verbose_) {
-    //     obstacle_cloud->is_dense = false;
-    //     obstacle_cloud->height = 1;
-    //     obstacle_cloud->width = obstacle_cloud->size();
-
-    //     pcl::io::savePCDFile("./data/obs.pcd", *obstacle_cloud);
-    // }
-
-    // LOG(INFO) << "valid obs: " << cnt_valid << ", total: " << cloud->size();
-
-    std::vector<double> floor_esti_data;  // 地面高度估计值
-
-    // step 2, 考察每个方向上的分布曲线
-    // 正常场景中，每个方向由较低高度开始（地面），转到较高的高度（物体）
-    // 如若不是，那么可能发生了遮挡或进入盲区
-    constexpr double default_ray_distance = -1;
-    const double floor_rh = floor_coeffs_[3];
-
-    for (int i = 0; i < 360; ++i) {
-        if (quit_flag_) {
-            return;
-        }
-
-        if (rays[i].size() < 2) {
-            // 该方向测量数据很少，在16线中是不太可能出现的（至少地面上应该有线），出现，则说明有严重遮挡或失效，认为该方向取一个默认的最小距离（车宽）
-            angle_distance_height[i] = Vec2d(default_ray_distance, floor_rh);
-            continue;
-        }
-
-        /// 取距离和高度
-        for (auto iter = rays[i].rbegin(); iter != rays[i].rend(); ++iter) {
-            if (iter->second < options_.min_th_floor_) {
-                angle_distance_height[i] = Vec2d(iter->first, iter->second);
-                continue;
-            }
-
-            auto next_iter = iter;
-            next_iter++;
-
-            if (next_iter != rays[i].rend()) {
-                if (iter->second > options_.min_th_floor_ && next_iter->second < options_.min_th_floor_) {
-                    // 当前点是障碍但下一个点不是
-                    angle_distance_height[i] = Vec2d(iter->first, iter->second);
-                    break;
-                }
-            } else {
-                angle_distance_height[i] = Vec2d(iter->first, iter->second);
-            }
-        }
-    }
-
-    // 以2D scan方式添加白色点
-    SetWhitePoints(angle_distance_height, kf, map);
+    return map.IsEmpty() ? nullptr : map.ToGridData();
 }
 
-void G2P5::SetWhitePoints(const std::vector<Vec2d> &pt2d, Keyframe::Ptr kf, G2P5MapPtr &map) {
-    assert(pt2d.size() == 360);
+bool G2P5::AddScanToMap(const PointCloudType& cloud, const SE3& pose, G2P5Map& map) const {
+    const Mat3d rotation = pose.rotationMatrix();
+    const Vec2d origin = pose.translation().head<2>();
+    const Vec4d floor = GetFloorPlane(cloud, rotation);
+    const double min_height = options_.min_th_floor_;
+    const double max_height = options_.max_th_floor_;
 
-    SE3 pose = kf->GetOptPose();
-    Vec3d orig = pose.translation();
-
-    for (int i = 0; i < 360; ++i) {
-        if (quit_flag_) {
-            return;
-        }
-
-        double angle = float(i) * constant::kDEG2RAD;
-        float r = pt2d[i][0];
-        float h = pt2d[i][1];
-
-        Vec3d p_local(r * cos(angle), r * sin(angle), h);
-        Vec3d p_world = pose * p_local;
-
-        /// 某方向无测量值时，认为无效
-        if (r <= 0 || r > options_.usable_scan_range_) {
-            /// 比较近时，涂白
-            if (r < 0.1) {
-                map->SetMissPoint(p_world[0], p_world[1], orig[0], orig[1], h, options_.lidar_height_);
-            }
+    // XY is in the map frame. Z stores height above this scan's ground plane.
+    std::array<std::map<double, Vec3d>, 360> rays;
+    std::vector<Vec3d> obstacles;
+    Vec2d min_xy = origin;
+    Vec2d max_xy = origin;
+    for (const auto& point : cloud) {
+        const Vec3d level = rotation * point.getVector3fMap().cast<double>();
+        const double range = level.head<2>().norm();
+        if (!level.allFinite() || range <= 0.0 || range > options_.usable_scan_range_) {
             continue;
         }
-
-        map->SetMissPoint(p_world[0], p_world[1], orig[0], orig[1], h, options_.lidar_height_);
+        const double height = floor.head<3>().dot(level) + floor.w();
+        if (height <= -min_height || height >= max_height) {
+            continue;
+        }
+        const Vec2d xy = origin + level.head<2>();
+        min_xy = min_xy.cwiseMin(xy);
+        max_xy = max_xy.cwiseMax(xy);
+        const Vec3d sample(xy.x(), xy.y(), height);
+        if (height > min_height) {
+            obstacles.push_back(sample);
+        }
+        const double angle = std::atan2(level.y(), level.x()) * constant::kRAD2DEG;
+        const int sector = (static_cast<int>(std::lround(angle)) + 360) % 360;
+        rays[sector].emplace(range, sample);
     }
-}
 
-bool G2P5::DetectPlaneCoeffs(Keyframe::Ptr kf) {
-    pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
-    pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
-    pcl::SACSegmentation<PointType> seg;
-    seg.setOptimizeCoefficients(true);
-    seg.setModelType(pcl::SACMODEL_PLANE);
-    seg.setMethodType(pcl::SAC_RANSAC);
-    seg.setDistanceThreshold(0.25);
-
-    CloudPtr cloud(new PointCloudType);
-    for (auto &pt : kf->GetCloud()->points) {
-        if (pt.z < options_.lidar_height_ + options_.default_floor_height_) {
-            cloud->points.push_back(pt);
+    float min_x, min_y, max_x, max_y;
+    map.GetMinAndMax(min_x, min_y, max_x, max_y);
+    if (map.IsEmpty() || min_xy.x() < min_x || min_xy.y() < min_y ||
+        max_xy.x() >= max_x || max_xy.y() >= max_y) {
+        // Keep a margin for subsequent observations. Resize preserves all existing cells.
+        if (!map.Resize(min_xy.x() - 1.0, min_xy.y() - 1.0, max_xy.x() + 1.0, max_xy.y() + 1.0)) {
+            return false;
         }
     }
 
-    cloud->width = cloud->points.size();
-    cloud->height = 1;
-    cloud->is_dense = false;
-
-    if (cloud->size() < 200) {
-        // LOG(ERROR) << "not enough points cloud->size(): " << cloud->size();
-        return false;
+    for (const Vec3d& point : obstacles) {
+        map.SetHitPoint(point.x(), point.y(), true, point.z());
     }
 
-    // if (options_.verbose_) {
-    //     pcl::io::savePCDFile("./data/floor_candi.pcd", *cloud);
-    // }
-
-    seg.setInputCloud(cloud);
-    seg.segment(*inliers, *coefficients);
-
-    if (coefficients->values[2] < 0.99) {
-        LOG(ERROR) << "floor is not horizontal. ";
-        return false;
+    for (const auto& ray : rays) {
+        if (ray.size() < 2) {
+            continue;
+        }
+        // Walk inward to the first obstacle with observed ground in front of it.
+        auto endpoint = ray.rbegin();
+        for (auto it = ray.rbegin(); it != ray.rend(); ++it) {
+            const auto nearer = std::next(it);
+            if (it->second.z() < min_height || nearer == ray.rend()) {
+                endpoint = it;
+            } else if (it->second.z() > min_height && nearer->second.z() < min_height) {
+                endpoint = it;
+                break;
+            }
+        }
+        const Vec3d& point = endpoint->second;
+        map.SetMissPoint(point.x(), point.y(), origin.x(), origin.y(), point.z(), floor.w());
     }
-
-    if (inliers->indices.size() < 100) {
-        LOG(ERROR) << "cannot get enough points on floor: " << inliers->indices.size();
-        return false;
-    }
-
-    for (int i = 0; i < 4; ++i) {
-        floor_coeffs_[i] = coefficients->values[i];
-    }
-    cloud->clear();
-
     return true;
+}
+
+Vec4d G2P5::GetFloorPlane(const PointCloudType& cloud, const Mat3d& rotation) const {
+    const Vec4d fixed_floor(0, 0, 1, -options_.default_floor_height_);
+    if (!options_.esti_floor_) {
+        return fixed_floor;
+    }
+
+    auto candidates = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    for (const auto& point : cloud) {
+        const Vec3d level = rotation * point.getVector3fMap().cast<double>();
+        if (level.allFinite() && level.z() <= options_.lidar_height_ + options_.default_floor_height_) {
+            candidates->emplace_back(level.x(), level.y(), level.z());
+        }
+    }
+    if (candidates->size() < 200) {
+        return fixed_floor;
+    }
+
+    pcl::SACSegmentation<pcl::PointXYZ> segmentation;
+    segmentation.setOptimizeCoefficients(true);
+    segmentation.setModelType(pcl::SACMODEL_PLANE);
+    segmentation.setMethodType(pcl::SAC_RANSAC);
+    segmentation.setDistanceThreshold(0.25);
+    segmentation.setInputCloud(candidates);
+    pcl::PointIndices inliers;
+    pcl::ModelCoefficients coefficients;
+    segmentation.segment(inliers, coefficients);
+    if (inliers.indices.size() < 100 || coefficients.values.size() != 4) {
+        return fixed_floor;
+    }
+
+    Vec4d floor = Eigen::Map<const Eigen::Vector4f>(coefficients.values.data()).cast<double>();
+    if (floor.z() < 0) {
+        floor = -floor;
+    }
+    if (floor.z() < 0.99) {
+        return fixed_floor;
+    }
+    return floor;
 }
 
 void G2P5::Init(std::string yaml_path) {
@@ -504,8 +377,7 @@ void G2P5::Init(std::string yaml_path) {
     frontend_map_ = std::make_shared<G2P5Map>(opt);
 
     if (options_.online_mode_) {
-        draw_frontend_map_thread_.SetProcFunc([this](Keyframe::Ptr kf) { RenderFront(kf); });
-        draw_frontend_map_thread_.Start();
+        draw_frontend_map_thread_ = std::thread([this] { RunFrontend(); });
     }
 
     draw_backend_map_thread_ = std::thread([this]() { RenderBack(); });

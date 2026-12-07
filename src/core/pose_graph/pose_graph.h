@@ -91,6 +91,11 @@ class PoseGraph {
         optimized_callback_ = std::move(callback);
     }
 
+    using KeyframeAddedCallback = std::function<void(MapKeyframe)>;
+    void SetKeyframeAddedCallback(KeyframeAddedCallback callback) {
+        keyframe_added_callback_ = std::move(callback);
+    }
+
     using DataCallback = std::function<void(PoseGraphDataPtr)>;
     void SetDataCallback(DataCallback callback) { data_callback_ = std::move(callback); }
 
@@ -155,6 +160,7 @@ class PoseGraph {
     std::size_t keyframes_since_last_batch_ = 0;
 
     OptimizedCallback optimized_callback_;
+    KeyframeAddedCallback keyframe_added_callback_;
     DataCallback data_callback_;
     std::uint64_t graph_version_ = 0;  // Protected by graph_mutex_.
     SE3 map_from_local_ = SE3();  // Protected by graph_mutex_.

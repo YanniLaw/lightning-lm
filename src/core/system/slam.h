@@ -68,7 +68,8 @@ class SlamSystem {
     void StartSLAM(/*std::string map_name*/);
 
     /// 保存地图，默认保存至./data/地图名/ 下方
-    void SaveMap(const std::string& path = "");
+    enum class SaveMapResult : std::uint32_t { kSuccess = 0, kEmpty = 3, kFailed = 5 };
+    SaveMapResult SaveMap(const std::string& path = "");
 
     std::optional<MapSnapshot> GetMapSnapshotIfChanged(
         std::uint64_t last_version) const;
@@ -80,7 +81,7 @@ class SlamSystem {
     bool ProcessLidar(const CloudPtr& cloud);
 
     /// Register consumers before starting the system.
-    void SetLIODataCallback(std::function<void(const LIOData&)> callback);
+    void SetLIODataCallback(LIO::DataCallback callback, LIO::IvoxPublishCheck publish_ivox = {});
     void SetLIOPoseCallback(std::function<void(const LIOState&)> callback);
     void SetNavStateCallback(std::function<void(const NavState&)> callback);
     void SetScanCallback(std::function<void(const CloudPtr&, const SE3&)> callback);
@@ -114,6 +115,7 @@ class SlamSystem {
     std::shared_ptr<g2p5::G2P5> g2p5_ = nullptr;        // 栅格地图
 
     std::function<void(const LIOData&)> lio_data_callback_;             // RVIZ
+    LIO::IvoxPublishCheck publish_ivox_;
     std::function<void(const LIOState&)> lio_pose_callback_;  // Scan-rate pose without cloud copies.
     std::function<void(const NavState&)> nav_state_callback_;           // UI
     std::function<void(const CloudPtr&, const SE3&)> scan_callback_;    // UI

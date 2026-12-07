@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,19 +41,15 @@ class Timer {
         auto t2 = std::chrono::steady_clock::now();
         auto time_used = std::chrono::duration_cast<std::chrono::duration<double>>(t2 - t1).count() * 1000;
 
-        if (records_.find(func_name) != records_.end()) {
-            records_[func_name].time_usage_in_ms_.emplace_back(time_used);
-            while (records_[func_name].time_usage_in_ms_.size() > 2000) {
-                records_[func_name].time_usage_in_ms_.pop_front();
-            }
-        } else {
-            records_.insert({func_name, TimerRecord(func_name, time_used)});
-        }
+        RecordTime(func_name, time_used);
 
         if (print) {
             LOG(INFO) << "func <" << func_name << "> timer: " << time_used << " ms";
         }
     }
+
+    // Record a duration measured in milliseconds.
+    static void RecordTime(const std::string& name, double time_ms);
 
     /// 打印记录的所有耗时
     static void PrintAll();
@@ -64,9 +61,12 @@ class Timer {
     static double GetMeanTime(const std::string& func_name);
 
     /// 清理记录
-    static void Clear() { records_.clear(); }
+    static void Clear();
 
    private:
+    static std::map<std::string, TimerRecord> CopyRecords();
+
+    static std::mutex records_mutex_;
     static std::map<std::string, TimerRecord> records_;
 };
 }  // namespace lightning

@@ -175,7 +175,9 @@ void LocalizationNode::Stop() {
     LOG(INFO) << "sensor input stats: imu accepted=" << stats.accepted_imu
               << " processed=" << stats.processed_imu << ", scans accepted=" << stats.accepted_scans
               << " processed=" << stats.processed_scans << ", invalid=" << stats.rejected_invalid
-              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full;
+              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full
+              << " dropped_scans=" << stats.dropped_scans
+              << " max_scan_queue_wait_s=" << stats.max_scan_queue_wait_seconds;
     tf_broadcaster_.reset();
     visualization_.reset();
     ui_.reset();

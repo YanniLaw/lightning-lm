@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -48,12 +49,14 @@ class SensorDispatcher final {
       std::size_t rejected_invalid = 0;
       std::size_t rejected_time = 0;
       std::size_t rejected_queue_full = 0;
+      std::size_t dropped_scans = 0;  // Previously accepted scans evicted before dispatch.
       std::size_t cancelled_imu = 0;
       std::size_t cancelled_scans = 0;
       std::size_t callback_failures = 0;
       std::size_t peak_imu_queue_size = 0;
       std::size_t peak_scan_queue_size = 0;
       std::size_t peak_point_cloud_bytes = 0;
+      double max_scan_queue_wait_seconds = 0.0;
     };
 
     using ImuCallback = std::function<void(const IMUPtr&)>;
@@ -74,7 +77,7 @@ class SensorDispatcher final {
     /// Add an IMU sample without waiting for the worker.
     InputResult AddImu(IMUPtr imu);
 
-    /// Add a shared scan without copying its point array.
+    /// Add a shared scan, evicting the oldest queued scans if needed.
     InputResult AddPointCloud(CloudPtr scan);
     InputResult AddWheelOdometry(OdomPtr data);
 
@@ -91,6 +94,7 @@ class SensorDispatcher final {
     struct PendingScan {
         CloudPtr data;
         std::size_t bytes = 0;
+        std::chrono::steady_clock::time_point queued_at;
     };
 
     enum class TaskType {
@@ -111,6 +115,8 @@ class SensorDispatcher final {
     static bool IsValidScan(const CloudPtr& scan);
 
     bool SelectTaskLocked(Task& task);
+    double OldestScanWaitSecondsLocked() const;
+    CloudPtr PopScanLocked();
     void CancelQueuedWorkLocked();
     void Run();
 
@@ -125,6 +131,7 @@ class SensorDispatcher final {
     std::deque<PendingScan> scan_queue_;
     std::deque<OdomPtr> wheel_queue_;
     std::size_t queued_point_cloud_bytes_ = 0;
+    std::size_t scan_drops_since_drain_ = 0;
 
     bool started_ = false;
     bool stop_requested_ = false;
