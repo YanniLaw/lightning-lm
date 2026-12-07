@@ -9,6 +9,8 @@
 #include "common/options.h"
 #include "core/lightning_math.hpp"
 #include "io/wheel_odometry_options.h"
+#include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning {
 
@@ -408,10 +410,14 @@ void LaserMapping::NotifyResult(const NavState& state,
     LIOResult result;
     result.state = ToLIOState(state, p_imu_->GetLastImu());
     result.update_type = update_type;
-    result.cloud = CopyCloud(scan_undistort_);
-    const CloudPtr& display_source =
-        update_type == LIOUpdateType::kScanMatched ? scan_down_body_ : scan_undistort_;
-    result.display_cloud = CopyCloud(display_source);
+    if (!options_.is_in_slam_mode_ || keyframe_selected) {
+        result.cloud = CopyCloud(scan_undistort_);
+    }
+    if (!needs_display_cloud_ || needs_display_cloud_()) {
+        const auto& display_source =
+            update_type == LIOUpdateType::kScanMatched ? scan_down_body_ : scan_undistort_;
+        result.display_cloud = CopyCloud(display_source);
+    }
     if (!options_.is_in_slam_mode_) {
         result.projected_cloud = update_type == LIOUpdateType::kScanMatched
                                      ? scan_accumulator_.BuildProjectedCloud(result)
@@ -427,6 +433,7 @@ bool LaserMapping::Run() {
         return false;
     }
 
+    const TicToc scan_timer;
     // 静止成功才提交并短路；失败时测量包和滤波器仍可进入原有运动流程。
     if (with_zero_velocity_update_ &&
         p_imu_->IsIMUInited() && keyframe_selector_.HasSelected() &&
@@ -437,13 +444,22 @@ bool LaserMapping::Run() {
         SyncStateAndPrediction(measures_.lidar_end_time_);
         NotifyLIOData(scan_undistort_, state_point_);
         NotifyResult(state_point_, LIOUpdateType::kZeroVelocity, false);
+        Timer::RecordTime("LIO scan (ZUPT)", scan_timer.toc());
         return true;
     }
 
+    const bool processed = ProcessScan();
+    Timer::RecordTime("LIO scan (regular)", scan_timer.toc());
+    return processed;
+}
+
+bool LaserMapping::ProcessScan() {
     /// IMU process, kf prediction, undistortion
     const bool imu_was_initialized = p_imu_->IsIMUInited();
     const auto previous_propagation_time = p_imu_->GetLastPropagationTime();
-    if (IsWheelOdomEnabled()) {
+    const bool fuse_wheel_odometry = IsWheelOdomEnabled();
+    const TicToc imu_timer;
+    if (fuse_wheel_odometry) {
         const bool wheel_updates_allowed =
             imu_was_initialized && !flg_first_scan_;
         p_imu_->ProcessWithWheelOdometry(
@@ -451,6 +467,9 @@ bool LaserMapping::Run() {
     } else {
         p_imu_->Process(measures_, kf_, scan_undistort_);
     }
+    Timer::RecordTime(fuse_wheel_odometry ? "    IMU, wheel odometry and deskew"
+                                         : "    IMU and deskew",
+                      imu_timer.toc());
 
     if (!imu_was_initialized && p_imu_->IsIMUInited()) {
       // Pending samples were received before initialization and are still raw.
@@ -555,7 +574,9 @@ bool LaserMapping::Run() {
     // pred_state.pos_ = state_point_.pos_;  // 假定位置不动行不行,防止速度漂移
     // kf_.ChangeX(pred_state);
 
+    const TicToc lidar_update_timer;
     const bool matched = kf_.Update(ESKF::ObsType::LIDAR, 1.0);
+    Timer::RecordTime("    Lidar update", lidar_update_timer.toc());
     SyncStateAndPrediction(p_imu_->GetLastPropagationTime());
 
     if (!matched) {

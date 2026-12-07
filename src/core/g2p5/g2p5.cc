@@ -15,6 +15,7 @@
 #include <pcl/segmentation/impl/sac_segmentation.hpp>
 #include <utility>
 
+#include "utils/tic_toc.h"
 #include "utils/timer.h"
 #include "yaml-cpp/yaml.h"
 
@@ -123,16 +124,16 @@ void G2P5::RenderFront() {
         render_until = keyframes_.size();
     }
 
-    Timer::Evaluate([&] {
-        // Limit each lock to one scan so graph updates can run between scans.
-        while (true) {
-            UL lock(map_mutex_);
-            if (quit_flag_ || redrawn_map_ || rendered_poses_.size() == render_until) {
-                break;
-            }
-            changed |= RenderNextKeyframe();
+    const TicToc mapping_timer;
+    // Limit each lock to one scan so graph updates can run between scans.
+    while (true) {
+        UL lock(map_mutex_);
+        if (quit_flag_ || redrawn_map_ || rendered_poses_.size() == render_until) {
+            break;
         }
-    }, "G2P5 Occupancy Mapping");
+        changed |= RenderNextKeyframe();
+    }
+    Timer::RecordTime("G2P5 Occupancy Mapping", mapping_timer.toc());
 
     {
         UL lock(map_mutex_);
@@ -142,7 +143,9 @@ void G2P5::RenderFront() {
         }
     }
     if (callback) {
+        const TicToc output_timer;
         callback(map->ToGridData());
+        Timer::RecordTime("G2P5 grid output", output_timer.toc());
     }
 }
 
@@ -203,14 +206,14 @@ void G2P5::RenderBack() {
         options.resolution_ = options_.grid_map_resolution_;
         auto grid = std::make_shared<G2P5Map>(options);
         bool success = true;
-        Timer::Evaluate([&] {
-            for (const auto& keyframe : snapshot->keyframes) {
-                if (quit_flag_ || !AddScanToMap(*keyframe.cloud, keyframe.optimized_pose, *grid)) {
-                    success = false;
-                    break;
-                }
+        const TicToc redraw_timer;
+        for (const auto& keyframe : snapshot->keyframes) {
+            if (quit_flag_ || !AddScanToMap(*keyframe.cloud, keyframe.optimized_pose, *grid)) {
+                success = false;
+                break;
             }
-        }, "G2P5 Global Redraw");
+        }
+        Timer::RecordTime("G2P5 Global Redraw", redraw_timer.toc());
 
         {
             UL lock(map_mutex_);

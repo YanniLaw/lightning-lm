@@ -20,6 +20,7 @@
 #include "core/optimization/optimizer_factory.h"
 #include "utils/thread_pool.h"
 #include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning {
 namespace {
@@ -449,6 +450,7 @@ WorkItem::Result PoseGraph::HandleKeyframe(const Keyframe::Ptr& keyframe) {
 }
 
 void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
+    const TicToc batch_timer;
     OptimizedCallback optimized_callback;
     DataCallback data_callback;
     PoseGraphDataPtr data_snapshot;
@@ -493,6 +495,7 @@ void PoseGraph::HandleWorkQueue(LoopClosing::MatchResult result) {
     }
 
     keyframes_since_last_batch_ = 0;
+    Timer::RecordTime("Pose graph batch", batch_timer.toc());
 
     DrainWorkQueue();
 }
@@ -604,6 +607,7 @@ std::optional<OptimizationResult> PoseGraph::TryOptimizeBatch(
     const TicToc solve_timer;
     OptimizationResult result = optimizer_->Optimize(20);
     const double solve_time_ms = solve_timer.toc();
+    Timer::RecordTime("Pose graph solve", solve_time_ms);
     LOG_IF(INFO, options_.verbose_)
         << "Pose graph (" << options_.optimizer_type_ << ") solve: "
         << solve_time_ms << " ms";

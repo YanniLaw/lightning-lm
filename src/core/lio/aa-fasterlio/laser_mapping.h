@@ -67,8 +67,10 @@ class LaserMapping final : public LIO {
     bool Init(const std::string& config_yaml);
     bool Init(const std::string& config_yaml, const LIOOptions& options) override;
 
-    void SetResultCallback(ResultCallback callback) override {
+    void SetResultCallback(ResultCallback callback,
+                           DisplayCloudCheck needs_display_cloud = {}) override {
         result_callback_ = std::move(callback);
+        needs_display_cloud_ = std::move(needs_display_cloud);
     }
     void SetPredictionCallback(PredictionCallback callback) override {
         prediction_callback_ = std::move(callback);
@@ -85,6 +87,7 @@ class LaserMapping final : public LIO {
 
    private:
     bool Run();
+    bool ProcessScan();
     bool HasPendingLidar() const { return lidar_pushed_ || !lidar_buffer_.empty(); }
     bool IsWheelOdomEnabled() const;
 
@@ -138,6 +141,7 @@ class LaserMapping final : public LIO {
     DataCallback lio_data_callback_;
     IvoxPublishCheck publish_ivox_;
     ResultCallback result_callback_;
+    DisplayCloudCheck needs_display_cloud_;
     PredictionCallback prediction_callback_;
 
     /// local map related

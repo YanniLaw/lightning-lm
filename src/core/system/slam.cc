@@ -22,6 +22,8 @@
 #include "core/maps/keyframe_map.h"
 #include "core/maps/tiled_map.h"
 #include "io/wheel_odometry_options.h"
+#include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning {
 
@@ -54,7 +56,9 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         return false;
     }
 
-    lio_->SetResultCallback([this](const LIOResult& result) { HandleLIOResult(result); });
+    lio_->SetResultCallback(
+        [this](const LIOResult& result) { HandleLIOResult(result); },
+        [this] { return static_cast<bool>(scan_callback_); });
     if (nav_state_callback_) {
         lio_->SetPredictionCallback([this](const LIOState& state) { HandleLIOPrediction(state); });
     }
@@ -211,6 +215,11 @@ void InstallMapDirectory(const fs::path& staging, const fs::path& target) {
 }  // namespace
 
 SlamSystem::SaveMapResult SlamSystem::SaveMap(const std::string& path) {
+  const TicToc save_timer;
+  const auto finish_save = [&](SaveMapResult status) {
+    Timer::RecordTime("Map save", save_timer.toc());
+    return status;
+  };
   fs::path target = path.empty() ? fs::path("./data") / map_name_ : fs::path(path);
   if (!target.has_filename()) {
     target = target.parent_path();
@@ -221,31 +230,39 @@ SlamSystem::SaveMapResult SlamSystem::SaveMap(const std::string& path) {
     if (!target.has_filename() || target.filename() == "." || target.filename() == ".." ||
         fs::is_symlink(target) || (fs::exists(target) && !fs::is_directory(target))) {
       LOG(ERROR) << "Invalid map directory " << target;
-      return result;
+      return finish_save(result);
     }
     std::vector<MapKeyframe> keyframes;
-    if (!pose_graph_ || !pose_graph_->FlushAndGetMapKeyframes(&keyframes)) {
+    const TicToc snapshot_timer;
+    const bool has_snapshot = pose_graph_ && pose_graph_->FlushAndGetMapKeyframes(&keyframes);
+    Timer::RecordTime("Map save snapshot", snapshot_timer.toc());
+    if (!has_snapshot) {
       LOG(ERROR) << "Could not obtain keyframes for " << target;
-      return result;
+      return finish_save(result);
     }
     const bool use_lio_pose = !pose_graph_->IsOptimizationEnabled();
+    const TicToc cloud_timer;
     auto cloud = BuildKeyframeMap(keyframes, use_lio_pose);
+    Timer::RecordTime("Map save 3D cloud", cloud_timer.toc());
     if (cloud->empty()) {
       LOG(WARNING) << "No map points to save in " << target;
-      return SaveMapResult::kEmpty;
+      return finish_save(SaveMapResult::kEmpty);
     }
 
     // All artifacts use the same frozen poses and clouds, including the grid.
     GridMapDataPtr grid;
     if (options_.with_gridmap_) {
+      const TicToc grid_timer;
       grid = g2p5_->BuildGridMap(keyframes, use_lio_pose);
+      Timer::RecordTime("Map save 2D grid", grid_timer.toc());
       if (!grid || !grid->width || !grid->height ||
           grid->cells.size() != static_cast<std::size_t>(grid->width) * grid->height) {
         LOG(ERROR) << "Could not build occupancy grid for " << target;
-        return result;
+        return finish_save(result);
       }
     }
 
+    const TicToc write_timer;
     const auto parent = target.has_parent_path() ? target.parent_path() : fs::path(".");
     fs::create_directories(parent);
     std::string pattern = (parent / ".lightning-map-XXXXXX").string();
@@ -268,6 +285,7 @@ SlamSystem::SaveMapResult SlamSystem::SaveMap(const std::string& path) {
       WriteGridMap(*grid, output);
     }
     InstallMapDirectory(staging, target);
+    Timer::RecordTime("Map save write", write_timer.toc());
     LOG(INFO) << "Saved map to " << target;
     result = SaveMapResult::kSuccess;
   } catch (const std::exception& error) {
@@ -283,7 +301,7 @@ SlamSystem::SaveMapResult SlamSystem::SaveMap(const std::string& path) {
       LOG(WARNING) << "Map staging directory retained at " << staging << ": " << error.message();
     }
   }
-  return result;
+  return finish_save(result);
 }
 
 void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {

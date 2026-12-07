@@ -15,6 +15,8 @@
 #include "ros/ros_visualization.h"
 #include "ros/sensor_bridge.h"
 #include "ros/slam_pose_publisher.h"
+#include "utils/tic_toc.h"
+#include "utils/timer.h"
 
 namespace lightning::ros {
 namespace {
@@ -281,10 +283,13 @@ void SlamNode::HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr mes
   if (stopping_.load() || !system_ || !message) {
     return;
   }
-    CloudPtr scan;
-    if (preprocess_.Process(*message, scan)) {
-      system_->ProcessLidar(scan);
-    }
+  CloudPtr scan;
+  const TicToc preprocess_timer;
+  const bool has_scan = preprocess_.Process(*message, scan);
+  Timer::RecordTime("Livox preprocessing", preprocess_timer.toc());
+  if (has_scan) {
+    system_->ProcessLidar(scan);
+  }
 }
 
 void SlamNode::HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message) {
@@ -317,6 +322,7 @@ void SlamNode::PublishGlobalMapIfChanged() {
     return;
   }
 
+  const TicToc publish_timer;
   const auto snapshot =
       system_->GetMapSnapshotIfChanged(published_map_version_);
   if (!snapshot) {
@@ -332,10 +338,13 @@ void SlamNode::PublishGlobalMapIfChanged() {
   visualization_->PublishGlobalMap(
       *cloud, snapshot->keyframes.back().timestamp);
   published_map_version_ = snapshot->version;
+  Timer::RecordTime("Global map publish", publish_timer.toc());
 }
 
 void SlamNode::Stop() {
-    stopping_.store(true);
+    if (stopping_.exchange(true)) {
+        return;
+    }
     if (global_map_timer_) {
         global_map_timer_->cancel();
         global_map_timer_.reset();

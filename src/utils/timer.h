@@ -48,6 +48,9 @@ class Timer {
         }
     }
 
+    // Record a duration measured in milliseconds.
+    static void RecordTime(const std::string& name, double time_ms);
+
     /// 打印记录的所有耗时
     static void PrintAll();
 
@@ -61,7 +64,6 @@ class Timer {
     static void Clear();
 
    private:
-    static void RecordTime(const std::string& name, double time_ms);
     static std::map<std::string, TimerRecord> CopyRecords();
 
     static std::mutex records_mutex_;
