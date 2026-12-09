@@ -9,7 +9,7 @@ def generate_launch_description():
     """Launch the online ROS 2 localization node."""
     config = LaunchConfiguration("config")
     default_config = PathJoinSubstitution(
-        [FindPackageShare("lightning"), "config", "indoor_mid360s.yaml"]
+        [FindPackageShare("lightning"), "config", "indoor_mid360s_online.yaml"]
     )
 
     return LaunchDescription(

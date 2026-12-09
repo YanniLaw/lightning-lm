@@ -26,7 +26,7 @@ zupt:
   velocity_variance: 0.0001 # (m/s)^2，零速观测每轴方差
 
 system:
-  with_rviz: false # 是否发布的RViz可视化话题
+  with_rviz: true # 是否发布的RViz可视化话题
   rviz_local_map_publish_hz: 2.0 # RViz累积局部地图发布频率，<=0表示每帧发布
   rviz_local_map_max_scans: 200 # RViz累积局部地图最多保留的扫描帧数
   rviz_path_publish_hz: 10.0 # RViz轨迹发布频率
@@ -47,7 +47,7 @@ system:
   evaluation: false
   lidar_loc_skip_num: 4
   lidar_odom_skip_num: 2
-  map_path: ./data/new_map/
+  map_path: ./data/gtsam/
   pub_tf: true
   provide_odom_frame: false # true: 在 map 与 published_frame 之间插入 odom_frame
   odom_frame: odom # provide=true 时使用，与 published_frame 及机体系名称不同

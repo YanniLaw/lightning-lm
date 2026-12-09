@@ -33,7 +33,7 @@ Panels:
     Experimental: false
     Name: Time
     SyncMode: 0
-    SyncSource: RegisterdCloud
+    SyncSource: LocalizationMapStatic
 Visualization Manager:
   Class: ""
   Displays:
@@ -148,8 +148,7 @@ Visualization Manager:
       Enabled: true
       Name: PoseGraph
       Namespaces:
-        pose_graph_loop_constraints: true
-        pose_graph_nodes: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Transient Local
@@ -161,7 +160,7 @@ Visualization Manager:
       Enabled: true
       Name: PoseGraphNodeIds
       Namespaces:
-        pose_graph_node_ids: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Transient Local
@@ -352,43 +351,8 @@ Visualization Manager:
       Show Names: true
       Tree:
         map:
-          odom:
-            center_of_rotation_link:
-              base_link:
-                back_rangefinder0_link:
-                  {}
-                back_rangefinder1_link:
-                  {}
-                back_rangefinder2_link:
-                  {}
-                ground_camera_link:
-                  ground_camera_depth_frame:
-                    ground_camera_color_frame:
-                      ground_camera_color_optical_frame:
-                        {}
-                    ground_camera_depth_optical_frame:
-                      {}
-                laser:
-                  {}
-                livox_frame:
-                  {}
-                rangefinder0_link:
-                  {}
-                rangefinder1_link:
-                  {}
-                rangefinder2_link:
-                  {}
-                tilt_fixed_link:
-                  tilt_link:
-                    head_camera_link:
-                      head_camera_depth_frame:
-                        head_camera_color_frame:
-                          head_camera_color_optical_frame:
-                            {}
-                        head_camera_depth_optical_frame:
-                          {}
-              imu_frame:
-                {}
+          imu_frame:
+            {}
       Update Interval: 0
       Value: true
     - Alpha: 0.699999988079071
@@ -417,7 +381,7 @@ Visualization Manager:
     - Class: rviz_common/Group
       Displays:
         - Class: rviz_default_plugins/MarkerArray
-          Enabled: true
+          Enabled: false
           Name: LocalizationPoses
           Namespaces:
             {}
@@ -427,7 +391,7 @@ Visualization Manager:
             History Policy: Keep Last
             Reliability Policy: Reliable
             Value: /localization/poses
-          Value: true
+          Value: false
         - Alpha: 1
           Buffer Length: 1
           Class: rviz_default_plugins/Path
@@ -496,10 +460,10 @@ Visualization Manager:
           Color: 255; 255; 255
           Color Transformer: Intensity
           Decay Time: 0
-          Enabled: true
+          Enabled: false
           Invert Rainbow: false
           Max Color: 255; 255; 255
-          Max Intensity: 160
+          Max Intensity: 255
           Min Color: 0; 0; 0
           Min Intensity: 0
           Name: LocalizationLocalMap
@@ -516,7 +480,7 @@ Visualization Manager:
             Value: /localization/local_map
           Use Fixed Frame: true
           Use rainbow: true
-          Value: true
+          Value: false
         - Alpha: 1
           Autocompute Intensity Bounds: true
           Autocompute Value Bounds:
@@ -532,7 +496,7 @@ Visualization Manager:
           Enabled: true
           Invert Rainbow: false
           Max Color: 255; 255; 255
-          Max Intensity: 160
+          Max Intensity: 255
           Min Color: 0; 0; 0
           Min Intensity: 0
           Name: LocalizationCurrentScan
@@ -583,7 +547,7 @@ Visualization Manager:
           Use Fixed Frame: true
           Use rainbow: false
           Value: true
-        - Alpha: 1
+        - Alpha: 0.30000001192092896
           Autocompute Intensity Bounds: true
           Autocompute Value Bounds:
             Max Value: 10
@@ -605,7 +569,7 @@ Visualization Manager:
           Position Transformer: XYZ
           Selectable: true
           Size (Pixels): 2
-          Size (m): 0.029999999329447746
+          Size (m): 0.019999999552965164
           Style: Flat Squares
           Topic:
             Depth: 1
@@ -664,16 +628,16 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 44.4290657043457
+      Distance: 30.337749481201172
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 2.8826866149902344
-        Y: -1.6919610500335693
-        Z: -0.027345869690179825
+        X: 4.426571846008301
+        Y: -1.7109869718551636
+        Z: -0.026975974440574646
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
@@ -682,7 +646,7 @@ Visualization Manager:
       Pitch: 1.5697963237762451
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 1.7953978776931763
+      Yaw: 1.8003976345062256
     Saved: ~
 Window Geometry:
   Displays:

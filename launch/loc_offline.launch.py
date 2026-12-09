@@ -19,7 +19,7 @@ def generate_launch_description():
 
     package_share = FindPackageShare("lightning")
     default_config = PathJoinSubstitution(
-        [package_share, "config", "indoor_mid360s.yaml"]
+        [package_share, "config", "indoor_mid360s_offline.yaml"]
     )
     default_rviz_config = PathJoinSubstitution(
         [package_share, "config", "lightning.rviz"]

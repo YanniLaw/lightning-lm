@@ -3,8 +3,8 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess, TimerAction
 from launch.conditions import IfCondition
 from launch.substitutions import (
     LaunchConfiguration,
+    NotEqualsSubstitution,
     PathJoinSubstitution,
-    PythonExpression,
 )
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
@@ -13,13 +13,14 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     """Launch SLAM, RViz2, and optional rosbag2 playback for offline debugging."""
     bag = LaunchConfiguration("bag")
+    has_bag = IfCondition(NotEqualsSubstitution(bag, ""))
     config = LaunchConfiguration("config")
     rviz_config = LaunchConfiguration("rviz_config")
     use_sim_time = LaunchConfiguration("use_sim_time")
 
     package_share = FindPackageShare("lightning")
     default_config = PathJoinSubstitution(
-        [package_share, "config", "indoor_mid360s.yaml"]
+        [package_share, "config", "indoor_mid360s_offline.yaml"]
     )
     default_rviz_config = PathJoinSubstitution(
         [package_share, "config", "lightning.rviz"]
@@ -49,7 +50,6 @@ def generate_launch_description():
             "--remap", "/tf:=/lightning/bag_tf",
             "/tf_static:=/lightning/bag_tf_static",
         ],
-        condition=IfCondition(PythonExpression(["'", bag, "' != ''"])),
         output="screen",
     )
 
@@ -59,8 +59,8 @@ def generate_launch_description():
                 "bag",
                 default_value="",
                 description=(
-                    "Path to a rosbag2 directory. Leave empty to disable "
-                    "automatic playback."
+                    "Path to a rosbag2 directory. Omit it to disable "
+                    "automatic playback and TF filtering."
                 ),
             ),
             DeclareLaunchArgument(
@@ -85,9 +85,10 @@ def generate_launch_description():
                 executable="filter_bag_tf.py",
                 output="screen",
                 parameters=[{"config_path": config}],
+                condition=has_bag,
             ),
             # Give the subscribers time to initialize before the first replayed
             # sensor messages are published.
-            TimerAction(period=1.0, actions=[bag_play]),
+            TimerAction(period=1.0, actions=[bag_play], condition=has_bag),
         ]
     )

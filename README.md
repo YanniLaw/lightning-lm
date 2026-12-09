@@ -215,9 +215,11 @@ Keep `/lio/odometry` separate from the encoder input `/odom`; ROS remapping can 
 `slam_offline.launch.py bag:=<bag-directory>` filters recorded dynamic and static TF using the same YAML as SLAM.
 The filter removes old map → odom / map → local_map and any recorded transform whose child is now owned by SLAM.
 It preserves `/odom` measurements and the rest of the robot TF, accumulating all static batches for late subscribers.
-For manual playback alongside this launch, use both remaps:
+Without `bag:=`, start the TF filter separately if manual playback needs it. Use the same YAML as SLAM and run the filter
+and the player in separate terminals.
 
 ```bash
+ros2 run lightning filter_bag_tf.py --ros-args -p config_path:=<slam-yaml>
 ros2 bag play <bag-directory> --clock --remap /tf:=/lightning/bag_tf /tf_static:=/lightning/bag_tf_static
 ```
 
