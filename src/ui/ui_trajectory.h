@@ -24,6 +24,7 @@ class UiTrajectory {
     }
 
     Vec3f At(const uint64_t idx) const { return pos_.at(idx); }
+    bool Empty() const { return pos_.empty(); }
 
    private:
     int max_size_ = 1e6;                               // 记录的最大点数

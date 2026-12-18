@@ -241,18 +241,12 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
     }
 
     // 不允许时间回退
-    static double last_lidar_loc_timestamp = -1;
-    double lidar_loc_delta_t = loc_result.timestamp_ - last_lidar_loc_timestamp;
-    if (last_lidar_loc_timestamp > 0) {
-        if (lidar_loc_delta_t < 0) {
-            LOG(ERROR) << "lidar loc 时间回退: " << lidar_loc_delta_t;
-            return false;
-        } else {
-            last_lidar_loc_timestamp = loc_result.timestamp_;
-        }
-    } else {
-        last_lidar_loc_timestamp = loc_result.timestamp_;
+    const double lidar_loc_delta_t = loc_result.timestamp_ - last_lidar_loc_input_time_;
+    if (last_lidar_loc_input_time_ > 0 && lidar_loc_delta_t < 0) {
+        LOG(ERROR) << "lidar loc 时间回退: " << lidar_loc_delta_t;
+        return false;
     }
+    last_lidar_loc_input_time_ = loc_result.timestamp_;
 
     // 增加一个PGO Frame并触发一次PGO
     auto new_frame = std::make_shared<PGOFrame>();
@@ -297,6 +291,9 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
 
 bool PGO::ProcessPGOFrame(std::shared_ptr<PGOFrame> frame) {
     impl_->AddPGOFrame(frame);
+    if (impl_->current_frame_ != frame) {
+        return false;
+    }
 
     impl_->lidar_loc_pose_queue_.emplace_back(impl_->result_.timestamp_, impl_->result_.pose_);
     while (impl_->lidar_loc_pose_queue_.size() > 50) {
@@ -314,6 +311,7 @@ std::shared_ptr<PGOFrame> PGO::GetCurrentPGOFrame() const { return impl_->curren
 
 bool PGO::Reset() {
     UL lock(impl_->data_mutex_);
+    last_lidar_loc_input_time_ = -1.0;
     smoother_->Reset();
     return impl_->Reset();
 }

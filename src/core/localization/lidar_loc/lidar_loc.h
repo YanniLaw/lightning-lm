@@ -1,6 +1,7 @@
 #pragma once
 
 #include <pcl/registration/icp.h>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -40,6 +41,8 @@ class LidarLoc {
         bool with_height_ = true;                      // 建图期间是否带有高度约束？
         bool force_2d_ = true;                         // 强制在2D空间
         float min_init_confidence_ = 0.1;              // 初始化时要求的最小分值
+        int grid_search_angle_step_ = 20;
+        double grid_search_angle_range_ = 20.0;
         bool init_with_fp_ = true;                     // 是否使用功能点进行初始化
         bool enable_parking_static_ = false;           // 是否在静止时输出固定位置
         bool enable_icp_adjust_ = false;               // 是否使用icp调整ndt匹配结果提高定位精度
@@ -49,9 +52,6 @@ class LidarLoc {
         float filter_z_max_ = 30.0;
         // float filter_intensity_min_ = 10.0;
         // float filter_intensity_max_ = 100.0;
-
-        /// 地图配置
-        TiledMap::Options map_option_ = TiledMap::Options();
 
         // 动态图层更新相关
         bool update_dynamic_cloud_ = true;     // 是否使用定位后的点云来更新动态图层
@@ -68,7 +68,11 @@ class LidarLoc {
     virtual ~LidarLoc();
 
     /// 初始化
-    bool Init(const std::string& config_path);
+    static std::shared_ptr<TiledMap> LoadMap(const std::string& config_path,
+                                             const std::string& map_path,
+                                             std::string* error = nullptr);
+    bool Init(const std::string& config_path, std::shared_ptr<TiledMap> map,
+              std::string* error = nullptr);
 
     /// 处理 lidar odom 消息
     bool ProcessLO(const NavState& state);
@@ -118,7 +122,7 @@ class LidarLoc {
 
     using MapUpdateCallback =
         std::function<void(const std::map<int, CloudPtr>&, const std::map<int, CloudPtr>&)>;
-    void SetMapUpdateCallback(MapUpdateCallback callback) { map_update_callback_ = std::move(callback); }
+    void SetMapUpdateCallback(MapUpdateCallback callback);
 
     /// 设置init pose
     void SetInitialPose(SE3 init_pose);
@@ -173,6 +177,7 @@ class LidarLoc {
      * 更新地图
      */
     void UpdateMapThread();
+    void NotifyMapUpdate();
 
     /**
      * 使用网格搜索best yaw
@@ -195,12 +200,13 @@ class LidarLoc {
 
     CloudPtr current_scan_ = nullptr;                   // 当前扫描
     MapUpdateCallback map_update_callback_;
+    std::mutex map_callback_mutex_;
     SE3 last_loc_pose_;
 
     std::mutex initial_pose_mutex_;  // 初始定位锁
     bool initial_pose_set_ = false;  // 定位是否被手动设置
     SE3 initial_pose_;               // 手动设置的初始位姿
-    bool loc_inited_ = false;        // 定位是否初始化成功
+    std::atomic_bool loc_inited_ = false;  // 定位是否初始化成功
 
     double current_timestamp_ = 0;  // 本次输入的时间戳
     double last_timestamp_ = 0;     // 上次输入的时间戳
@@ -255,7 +261,7 @@ class LidarLoc {
     std::vector<SE3> fp_init_fail_pose_vec_;
     double fp_last_tried_time_ = 0;
 
-    bool update_map_quit_ = false;
+    std::atomic_bool update_map_quit_ = false;
     std::thread update_map_thread_;            // 地图更新
     std::shared_ptr<TiledMap> map_ = nullptr;  // 地图
     double map_height_ = 0;

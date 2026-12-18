@@ -9,6 +9,8 @@ bool PangolinWindow::Init() { return true; }
 
 void PangolinWindow::Reset(const std::vector<Keyframe::Ptr>&) {}
 
+void PangolinWindow::Reset() {}
+
 void PangolinWindow::UpdatePointCloudGlobal(const std::map<int, CloudPtr>&) {}
 
 void PangolinWindow::UpdatePointCloudDynamic(const std::map<int, CloudPtr>&) {}

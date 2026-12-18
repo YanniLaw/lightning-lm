@@ -39,6 +39,7 @@ InputResult SensorDispatcher::AddImu(IMUPtr imu) {
     if (!IsValidImu(imu)) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.rejected_invalid;
+        LOG_EVERY_T(WARNING, 5) << "Rejected invalid IMU sample";
         return InputResult::InvalidData;
     }
 
@@ -53,6 +54,8 @@ InputResult SensorDispatcher::AddImu(IMUPtr imu) {
     if (last_accepted_imu_time_ >= 0 &&
         imu->timestamp < last_accepted_imu_time_) {
         ++stats_.rejected_time;
+        LOG_EVERY_T(WARNING, 5) << "Rejected IMU sample, timestamp moved back by "
+                                << (last_accepted_imu_time_ - imu->timestamp) * 1000.0 << " ms";
         return InputResult::TimeDiscontinuity;
     }
 
@@ -75,6 +78,7 @@ InputResult SensorDispatcher::AddPointCloud(CloudPtr scan) {
     if (!IsValidScan(scan)) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.rejected_invalid;
+        LOG_EVERY_T(WARNING, 5) << "Rejected invalid LiDAR scan";
         return InputResult::InvalidData;
     }
 
@@ -90,6 +94,8 @@ InputResult SensorDispatcher::AddPointCloud(CloudPtr scan) {
     const double timestamp = math::ToSec(scan->header.stamp);
     if (last_accepted_scan_time_ >= 0 && timestamp < last_accepted_scan_time_) {
         ++stats_.rejected_time;
+        LOG_EVERY_T(WARNING, 5) << "Rejected LiDAR scan, timestamp moved back by "
+                                << (last_accepted_scan_time_ - timestamp) * 1000.0 << " ms";
         return InputResult::TimeDiscontinuity;
     }
 

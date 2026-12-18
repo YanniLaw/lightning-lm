@@ -216,14 +216,14 @@ void PangolinWindowImpl::DrawAll() {
 
     current_scan_ui_->Render();
 
-    if (draw_frontend_traj_) {
+    if (draw_frontend_traj_ && !traj_newest_state_->Empty()) {
         traj_newest_state_->Render();
         // 车
         frontend_car_.SetPose(newest_frontend_pose_);  // 车在current pose上
         frontend_car_.Render();
     }
 
-    if (draw_backend_traj_) {
+    if (draw_backend_traj_ && !traj_scans_->Empty()) {
         traj_scans_->Render();
         // 车
         backend_car_.SetPose(newest_backend_pose_);
@@ -261,6 +261,18 @@ void PangolinWindowImpl::DrawAll() {
 
 void PangolinWindowImpl::RenderClouds() {
     UL lock(mtx_reset_);
+
+    // Free trajectory buffers while the render thread owns the GL context.
+    if (reset_requested_.exchange(false)) {
+        cloud_map_ui_.clear();
+        cloud_dyn_ui_.clear();
+        scans_.clear();
+        current_scan_ui_ = std::make_shared<ui::UiCloud>();
+        traj_scans_->Clear();
+        traj_newest_state_->Clear();
+        cloud_global_need_update_.store(true);
+        cloud_dynamic_need_update_.store(true);
+    }
 
     // 更新各种推送过来的状态
     UpdateGlobalMap();
@@ -415,7 +427,7 @@ void PangolinWindowImpl::Render() {
         RenderClouds();
 
         /// 处理相机跟随问题
-        if (following_loc_) {
+        if (following_loc_ && !traj_newest_state_->Empty()) {
             Eigen::Vector3d translation = newest_frontend_pose_.translation();
             Sophus::SE3d newest_frontend_pose_new(Eigen::Quaterniond::Identity(),
                                                   Eigen::Vector3d(translation.x(), translation.y(), 0.0));

@@ -1,0 +1,5 @@
+# Load a Lightning map directory. An empty path uses system.map_path.
+string map_path
+---
+bool success
+string message

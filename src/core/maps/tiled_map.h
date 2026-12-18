@@ -6,6 +6,7 @@
 #define LIGHNING_TILED_MAP_H
 
 #include <opencv2/core/core.hpp>
+#include <atomic>
 #include <set>
 #include <map>
 #include <unordered_map>
@@ -136,10 +137,11 @@ class TiledMap {
                             const std::string& index_map_path = "");
 
     /// 载入地图索引文件
-    bool LoadMapIndex();
+    bool LoadMapIndex(std::string* error = nullptr);
 
-    /// 载入某个位置附近的点云
-    void LoadOnPose(const SE3& pose);
+    /// 载入某个位置附近的点云，中心网格变化时返回 true。
+    bool LoadOnPose(const SE3& pose);
+    bool HasStaticTileNear(const SE3& pose) const;
 
     // /// 载入某个位置附近的点云
     // void LoadOnPose(const SE3& pose, bool wndt = true);
@@ -168,6 +170,7 @@ class TiledMap {
     /// accessors
     /// 获取地图原点
     Vec3d GetOrigin() const { return origin_; }
+    const Options& GetOptions() const { return options_; }
 
     /// 添加地图功能点
     void AddFP(const FunctionalPoint& fp) { func_points_.emplace_back(fp); }
@@ -177,13 +180,7 @@ class TiledMap {
 
     int NumActiveChunks() const { return loaded_chunks_.size(); }
 
-    bool MapUpdated() const { return map_updated_; }
-    bool DynamicMapUpdated() const { return dynamic_map_updated_; }
-
-    void CleanMapUpdate() {
-        map_updated_ = false;
-        dynamic_map_updated_ = false;
-    }
+    bool CheckAndClearMapUpdate() { return needs_map_update_.exchange(false); }
 
     /// 更新静态点云地图
     void AddStaticCloud(CloudPtr cloud);
@@ -214,20 +211,23 @@ class TiledMap {
         {
             UL lock(static_data_mutex_);
             for (auto& idx : loaded_chunks_) {
-                if (!static_chunks_[idx]->cloud_->empty()) {
+                const auto& cloud = static_chunks_[idx]->cloud_;
+                if (cloud && !cloud->empty()) {
                     has_cloud = true;
+                    ndt->AddTarget(cloud);
                 }
-                ndt->AddTarget(static_chunks_[idx]->cloud_);
             }
         }
 
         {
             UL lock(dynamic_data_mutex_);
             for (auto& idx : loaded_chunks_) {
-                if (dynamic_chunks_.find(idx) != dynamic_chunks_.end()) {
-                    if (dynamic_chunks_[idx]->cloud_ != nullptr) {
+                const auto chunk = dynamic_chunks_.find(idx);
+                if (chunk != dynamic_chunks_.end()) {
+                    const auto& cloud = chunk->second->cloud_;
+                    if (cloud && !cloud->empty()) {
                         has_cloud = true;
-                        ndt->AddTarget(dynamic_chunks_[idx]->cloud_);
+                        ndt->AddTarget(cloud);
                     }
                 }
             }
@@ -253,19 +253,21 @@ class TiledMap {
    private:
     /// 注意这里有个边长
     inline Vec2i Pos2Grid(const Vec2f& pt) const {
-        Vec2d p = ((pt.cast<double>() * options_.inv_chunk_size_) + Vec2d(0.5, 0.5));
-        return Vec2i(floor(p[0]), floor(p[1]));
+        return Pos2Grid(Vec2d(pt.cast<double>()));
     }
 
     inline Vec2i Pos2Grid(const Vec2d& pt) const {
-        Vec2d p = ((pt * options_.inv_chunk_size_) + Vec2d(0.5, 0.5));
-        return Vec2i(floor(p[0]), floor(p[1]));
+        return GridCoordinates(pt).cast<int>();
+    }
+
+    Vec2d GridCoordinates(const Vec2d& point) const {
+        return (point * options_.inv_chunk_size_ + Vec2d(0.5, 0.5)).array().floor();
     }
 
     Options options_;
     NdtMapOptions ndt_map_options_;
 
-    std::mutex static_data_mutex_;   // 静态数据锁
+    mutable std::mutex static_data_mutex_;  // 静态数据锁
     std::mutex dynamic_data_mutex_;  // 动态数据锁
 
     Vec3d origin_ = Vec3d::Zero();
@@ -278,8 +280,7 @@ class TiledMap {
     bool last_load_grid_set_ = false;       // 上次加载的flag
 
     std::set<Vec2i, math::less_vec<2>> loaded_chunks_;  // 已经载入的区块，以网格ID为索引
-    bool map_updated_ = false;
-    bool dynamic_map_updated_ = false;
+    std::atomic_bool needs_map_update_{false};
 
     std::map<int, DynamicPolygon> dynamic_polygon_;  // 动态区域，从txt中读取
 

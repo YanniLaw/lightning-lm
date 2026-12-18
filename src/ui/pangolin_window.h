@@ -30,6 +30,7 @@ class PangolinWindow {
     bool Init();
 
     void Reset(const std::vector<Keyframe::Ptr>& keyframes);
+    void Reset();
 
     /// 更新激光地图点云，在激光定位中的地图发生改变时，由fusion调用
     void UpdatePointCloudGlobal(const std::map<int, CloudPtr>& cloud);

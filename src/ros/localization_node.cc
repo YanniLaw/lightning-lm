@@ -1,6 +1,7 @@
 #include "ros/localization_node.h"
 
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <utility>
 
@@ -8,9 +9,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "common/eigen_types.h"
-#include "common/sensor_data.h"
 #include "core/localization/localization.h"
-#include "core/system/sensor_dispatcher.h"
 #include "ros/ros_conversions.h"
 #include "ros/sensor_bridge.h"
 
@@ -23,13 +22,12 @@ LocalizationNode::~LocalizationNode() { Stop(); }
 
 bool LocalizationNode::Init() {
     YAML::Node yaml;
-    std::string map_path;
     bool pub_tf = true;
     try {
         yaml = YAML::LoadFile(config_path_);
         if (!preprocess_.Init(yaml)) return false;
         const auto system = yaml["system"];
-        map_path = system["map_path"].as<std::string>();
+        default_map_path_ = system["map_path"].as<std::string>("");
         if (const auto setting = system["pub_tf"]) {
             pub_tf = setting.as<bool>();
         }
@@ -64,65 +62,9 @@ bool LocalizationNode::Init() {
             shared_from_this(), local_map_publish_hz, local_map_max_scans, path_publish_hz);
     }
 
-    loc::Localization::Options options;
-    options.online_mode_ = true;
-    localization_ = std::make_unique<loc::Localization>(options);
-
-    // Fan out each core callback so Pangolin and RViz can consume the same
-    // localization output without replacing one another's handlers.
-    if (ui_ || visualization_) {
-        localization_->SetNavStateCallback([this](const NavState& state) {
-            if (ui_) {
-                ui_->UpdateNavState(state);
-            }
-            if (visualization_) {
-                visualization_->PublishNavState(state);
-            }
-        });
-        localization_->SetScanCallback([this](const CloudPtr& cloud, const SE3& pose) {
-            if (ui_) {
-                ui_->UpdateScan(cloud, pose);
-            }
-            if (visualization_) {
-                visualization_->PublishScan(cloud, pose);
-            }
-        });
-        localization_->SetMapUpdateCallback(
-            [this](const std::map<int, CloudPtr>& static_cloud,
-                   const std::map<int, CloudPtr>& dynamic_cloud) {
-                if (ui_) {
-                    ui_->UpdatePointCloudGlobal(static_cloud);
-                    ui_->UpdatePointCloudDynamic(dynamic_cloud);
-                }
-                if (visualization_) {
-                    visualization_->PublishMap(static_cloud, dynamic_cloud);
-                }
-            });
-    }
-    if (ui_) {
-        localization_->SetRecentPoseCallback([this](const SE3& pose) { ui_->UpdateRecentPose(pose); });
-    }
-
-    // The map thread can publish as soon as the core starts.
-    if (!localization_->Init(config_path_, map_path)) {
-        LOG(ERROR) << "failed to initialize localization core";
-        Stop();
-        return false;
-    }
-
     if (pub_tf) {
         tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(shared_from_this());
-        localization_->SetResultCallback([this](const loc::LocalizationResult& result) {
-            if (result.valid_) {
-                tf_broadcaster_->sendTransform(ToTransform(result));
-            }
-        });
     }
-
-    sensor_dispatcher_ = std::make_unique<sys::SensorDispatcher>(
-        sys::SensorDispatcher::Options{},
-        [this](const IMUPtr& imu) { localization_->ProcessIMU(imu); },
-        [this](const CloudPtr& scan) { localization_->ProcessLidar(scan); });
 
     const auto imu_topic = yaml["common"]["imu_topic"].as<std::string>();
     const auto cloud_topic = yaml["common"]["lidar_topic"].as<std::string>();
@@ -157,67 +99,295 @@ bool LocalizationNode::Init() {
         },
         subscription_options);
 
-    localization_->SetExternalPose(Quatd::Identity(), Vec3d::Zero());
-    sensor_dispatcher_->Start();
-    LOG(INFO) << "localization ROS node has been created";
+    control_callback_group_ =
+        create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    load_map_service_ = create_service<srv::LoadMap>(
+        "/localization/load_map",
+        [this](const std::shared_ptr<srv::LoadMap::Request> request,
+               std::shared_ptr<srv::LoadMap::Response> response) {
+            response->success = LoadMap(request->map_path, response->message);
+        },
+        rclcpp::ServicesQoS(), control_callback_group_);
+    initial_pose_service_ = create_service<srv::SetInitialPose>(
+        "/localization/set_initial_pose",
+        [this](const std::shared_ptr<srv::SetInitialPose::Request> request,
+               std::shared_ptr<srv::SetInitialPose::Response> response) {
+            response->success = SetInitialPose(request->pose, response->message);
+        },
+        rclcpp::ServicesQoS(), control_callback_group_);
+    subscription_options.callback_group = control_callback_group_;
+    initial_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/initialpose", qos,
+        [this](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr message) {
+            HandleInitialPose(std::move(message));
+        },
+        subscription_options);
+
+    LOG(INFO) << "localization ROS node is waiting for a map";
     return true;
 }
 
+bool LocalizationNode::LoadMap(const std::string& map_path, std::string& message) {
+    const std::string& requested_path = map_path.empty() ? default_map_path_ : map_path;
+    if (requested_path.empty()) {
+        message = "Map path is empty and system.map_path is not configured";
+        LOG(WARNING) << message;
+        return false;
+    }
+
+    std::string resolved_path;
+    std::unique_ptr<loc::Localization> next;
+    std::unique_ptr<sys::SensorDispatcher> dispatcher;
+    try {
+        resolved_path = std::filesystem::absolute(requested_path).string();
+        if (localization_ && localization_->IsCurrentMap(resolved_path)) {
+            std::lock_guard<std::mutex> lock(input_mutex_);
+            if (sensor_dispatcher_ && sensor_dispatcher_->IsFaulted()) {
+                message = "Sensor dispatcher faulted";
+                return false;
+            }
+            if (!sensor_dispatcher_ || !sensor_dispatcher_->IsRunning()) {
+                message = "Tracking stopped, set an initial pose to restart";
+                return false;
+            }
+            message = "Map already loaded";
+            return true;
+        }
+
+        // 准备新地图期间，旧分发器继续向原定位核心提供数据。
+        loc::Localization::Options options;
+        options.online_mode_ = true;
+        next = std::make_unique<loc::Localization>(options);
+        if (!next->InitWithMap(config_path_, resolved_path, &message)) {
+            LOG(ERROR) << message;
+            return false;
+        }
+        dispatcher = CreateDispatcher(*next);
+    } catch (const std::exception& exception) {
+        message = "Could not load map " + requested_path + ": " + exception.what();
+        LOG(ERROR) << message;
+        return false;
+    }
+
+    if (localization_) {
+        StopDispatcher(sys::SensorDispatcher::StopMode::kCancel);
+        localization_->Finish();
+    }
+
+    localization_ = std::move(next);
+    ResetVisualization();
+    RegisterOutputCallbacks(*localization_);
+    {
+        std::lock_guard<std::mutex> lock(input_mutex_);
+        sensor_dispatcher_ = std::move(dispatcher);
+    }
+    message = "Map loaded " + resolved_path + ", LIO started, waiting for an initial pose";
+    LOG(INFO) << message;
+    return true;
+}
+
+std::unique_ptr<sys::SensorDispatcher> LocalizationNode::CreateDispatcher(loc::Localization& localization) {
+    auto dispatcher = std::make_unique<sys::SensorDispatcher>(
+        sys::SensorDispatcher::Options{},
+        [core = &localization](const IMUPtr& imu) { core->ProcessIMU(imu); },
+        [core = &localization](const CloudPtr& scan) { core->ProcessLidar(scan); });
+    dispatcher->Start();
+    return dispatcher;
+}
+
+void LocalizationNode::ResetVisualization() {
+    if (ui_) {
+        ui_->Reset();
+    }
+    if (visualization_) {
+        visualization_->Reset();
+    }
+}
+
+void LocalizationNode::PublishMap(const std::map<int, CloudPtr>& static_cloud,
+                                  const std::map<int, CloudPtr>& dynamic_cloud) {
+    if (ui_) {
+        ui_->UpdatePointCloudGlobal(static_cloud);
+        ui_->UpdatePointCloudDynamic(dynamic_cloud);
+    }
+    if (visualization_) {
+        visualization_->PublishMap(static_cloud, dynamic_cloud);
+    }
+}
+
+void LocalizationNode::RegisterOutputCallbacks(loc::Localization& localization) {
+    // Pangolin and RViz consume the same core output.
+    if (ui_ || visualization_) {
+        localization.SetNavStateCallback([this](const NavState& state) {
+            if (ui_) {
+                ui_->UpdateNavState(state);
+            }
+            if (visualization_) {
+                visualization_->PublishNavState(state);
+            }
+        });
+        localization.SetScanCallback([this](const CloudPtr& cloud, const SE3& pose) {
+            if (ui_) {
+                ui_->UpdateScan(cloud, pose);
+            }
+            if (visualization_) {
+                visualization_->PublishScan(cloud, pose);
+            }
+        });
+        localization.SetMapUpdateCallback(
+            [this](const std::map<int, CloudPtr>& static_cloud,
+                   const std::map<int, CloudPtr>& dynamic_cloud) {
+                PublishMap(static_cloud, dynamic_cloud);
+            });
+    }
+    if (ui_) {
+        localization.SetRecentPoseCallback([this](const SE3& pose) { ui_->UpdateRecentPose(pose); });
+    }
+    if (tf_broadcaster_) {
+        localization.SetResultCallback([this](const loc::LocalizationResult& result) {
+            if (result.valid_) {
+                tf_broadcaster_->sendTransform(ToTransform(result));
+            }
+        });
+    }
+}
+
+bool LocalizationNode::SetInitialPose(const geometry_msgs::msg::PoseStamped& pose, std::string& message) {
+    if (!localization_) {
+        message = "Load a map before setting an initial pose";
+        return false;
+    }
+    if (pose.header.frame_id != "map" || !IsValidPose(pose.pose)) {
+        message = "Initial pose must be a finite pose in map with a valid quaternion";
+        return false;
+    }
+
+    const auto& position = pose.pose.position;
+    const auto& orientation = pose.pose.orientation;
+    const Quatd rotation(orientation.w, orientation.x, orientation.y, orientation.z);
+    const SE3 initial_pose(rotation.normalized(), Vec3d(position.x, position.y, position.z));
+    if (!localization_->ValidateInitialPose(initial_pose, &message)) {
+        return false;
+    }
+
+    std::unique_ptr<sys::SensorDispatcher> dispatcher;
+    // 检查是否首次设置初始位姿。首次设置时，会复用现有的LIO核心，否则需要停止旧的分发器并重新创建新的分发器。
+    if (!localization_->IsWaitingForInitialPose()) {
+        try {
+            dispatcher = CreateDispatcher(*localization_);
+        } catch (const std::exception& exception) {
+            message = exception.what();
+            return false;
+        }
+        StopDispatcher(sys::SensorDispatcher::StopMode::kCancel);
+        localization_->SetMapUpdateCallback({});
+    }
+
+    const bool success = localization_->SetInitialPose(initial_pose, &message);
+    if (dispatcher) {
+        // 等旧匹配线程退出后再清理轨迹。重启失败也保留地图预览。
+        ResetVisualization();
+        RegisterOutputCallbacks(*localization_);
+        if (success) {
+            std::lock_guard<std::mutex> lock(input_mutex_);
+            sensor_dispatcher_ = std::move(dispatcher);
+        }
+    }
+    if (success) {
+        message = "Initial pose set";
+    }
+    return success;
+}
+
+void LocalizationNode::HandleInitialPose(geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr message) {
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header = message->header;
+    pose.pose = message->pose.pose;
+    std::string result;
+    if (!SetInitialPose(pose, result)) {
+        LOG(WARNING) << result;
+    }
+}
+
 void LocalizationNode::HandleImu(sensor_msgs::msg::Imu::ConstSharedPtr message) {
-    IMUPtr imu;
-    if (!message || !ToImuData(*message, imu)) {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    if (!sensor_dispatcher_) {
         return;
     }
-    const InputResult result = sensor_dispatcher_->AddImu(std::move(imu));
-    if (result == InputResult::InvalidData || result == InputResult::TimeDiscontinuity) {
-        LOG(WARNING) << "reject IMU input: " << static_cast<int>(result);
+
+    IMUPtr imu;
+    if (ToImuData(*message, imu)) {
+        sensor_dispatcher_->AddImu(std::move(imu));
     }
 }
 
 void LocalizationNode::HandlePointCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr message) {
+    const auto generation = GetDispatcherGeneration();
     CloudPtr scan;
-    if (message && preprocess_.Process(*message, scan)) {
-        EnqueueScan(std::move(scan));
+    if (generation && preprocess_.Process(*message, scan)) {
+        EnqueueScan(std::move(scan), *generation);
     }
 }
 
 void LocalizationNode::HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) {
+    const auto generation = GetDispatcherGeneration();
     CloudPtr scan;
-    if (message && preprocess_.Process(*message, scan)) {
-        EnqueueScan(std::move(scan));
+    if (generation && preprocess_.Process(*message, scan)) {
+        EnqueueScan(std::move(scan), *generation);
     }
 }
 
-void LocalizationNode::EnqueueScan(CloudPtr scan) {
-    const InputResult result = sensor_dispatcher_->AddPointCloud(std::move(scan));
-    if (result == InputResult::InvalidData || result == InputResult::TimeDiscontinuity) {
-        LOG(WARNING) << "reject lidar input: " << static_cast<int>(result);
+std::optional<std::uint64_t> LocalizationNode::GetDispatcherGeneration() {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    if (!sensor_dispatcher_) {
+        return std::nullopt;
     }
+    return dispatcher_generation_;
+}
+
+void LocalizationNode::EnqueueScan(CloudPtr scan, std::uint64_t generation) {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    // StopDispatcher 移除分发器时递增代次，丢弃在切换前开始预处理的点云。
+    if (generation != dispatcher_generation_) {
+        return;
+    }
+    sensor_dispatcher_->AddPointCloud(std::move(scan));
+}
+
+void LocalizationNode::StopDispatcher(sys::SensorDispatcher::StopMode mode) {
+    std::unique_ptr<sys::SensorDispatcher> dispatcher;
+    {
+        std::lock_guard<std::mutex> lock(input_mutex_);
+        if (!sensor_dispatcher_) {
+            return;
+        }
+        ++dispatcher_generation_;
+        dispatcher = std::move(sensor_dispatcher_);
+    }
+
+    dispatcher->Stop(mode);
+    const auto stats = dispatcher->GetStats();
+    LOG(INFO) << "sensor input stats: imu accepted=" << stats.accepted_imu
+              << " processed=" << stats.processed_imu << ", scans accepted=" << stats.accepted_scans
+              << " processed=" << stats.processed_scans << ", invalid=" << stats.rejected_invalid
+              << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full
+              << " dropped_scans=" << stats.dropped_scans
+              << " max_scan_queue_wait_s=" << stats.max_scan_queue_wait_seconds;
 }
 
 void LocalizationNode::Stop() {
+    load_map_service_.reset();
+    initial_pose_service_.reset();
+    initial_pose_subscription_.reset();
     imu_subscription_.reset();
     cloud_subscription_.reset();
     livox_subscription_.reset();
 
-    // Draining input and finishing localization can still invoke output callbacks.
-    if (sensor_dispatcher_) {
-        sensor_dispatcher_->Stop(sys::SensorDispatcher::StopMode::kDrain);
-    }
+    StopDispatcher(sys::SensorDispatcher::StopMode::kDrain);
     if (localization_) {
         localization_->Finish();
+        localization_.reset();
     }
-    if (sensor_dispatcher_) {
-        const auto stats = sensor_dispatcher_->GetStats();
-        LOG(INFO) << "sensor input stats: imu accepted=" << stats.accepted_imu
-                  << " processed=" << stats.processed_imu << ", scans accepted=" << stats.accepted_scans
-                  << " processed=" << stats.processed_scans << ", invalid=" << stats.rejected_invalid
-                  << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full
-                  << " dropped_scans=" << stats.dropped_scans
-                  << " max_scan_queue_wait_s=" << stats.max_scan_queue_wait_seconds;
-    }
-    sensor_dispatcher_.reset();
-    localization_.reset();
     tf_broadcaster_.reset();
     visualization_.reset();
     ui_.reset();

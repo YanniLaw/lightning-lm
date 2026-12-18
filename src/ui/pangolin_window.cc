@@ -7,6 +7,7 @@ PangolinWindow::~PangolinWindow() { Quit(); }
 
 bool PangolinWindow::Init() {
     impl_->cloud_global_need_update_.store(false);
+    impl_->cloud_dynamic_need_update_.store(false);
     impl_->kf_result_need_update_.store(false);
     impl_->lidarloc_need_update_.store(false);
     impl_->current_scan_need_update_.store(false);
@@ -20,6 +21,24 @@ bool PangolinWindow::Init() {
 }
 
 void PangolinWindow::Reset(const std::vector<Keyframe::Ptr>& keyframes) { impl_->Reset(keyframes); }
+
+void PangolinWindow::Reset() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx_current_scan_);
+        impl_->current_scan_->clear();
+        impl_->current_scan_need_update_.store(false);
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx_nav_state_);
+        impl_->kf_result_need_update_.store(false);
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx_map_cloud_);
+        impl_->cloud_global_map_.clear();
+        impl_->cloud_dynamic_map_.clear();
+        impl_->reset_requested_.store(true);
+    }
+}
 
 void PangolinWindow::Quit() {
     if (impl_->render_thread_.joinable()) {

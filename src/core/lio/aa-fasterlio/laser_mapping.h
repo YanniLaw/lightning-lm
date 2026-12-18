@@ -148,6 +148,8 @@ class LaserMapping final : public LIO {
     double filter_size_map_min_ = 0;
 
     /// params
+    int max_iterations_ = 8;
+    float plane_fit_threshold_ = 0.1F;
     std::vector<double> extrinT_{3, 0.0};  // lidar-imu translation
     std::vector<double> extrinR_{9, 0.0};  // lidar-imu rotation
     Mat3d offset_R_lidar_fixed_ = Mat3d::Identity();

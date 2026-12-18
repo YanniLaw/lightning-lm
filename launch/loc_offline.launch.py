@@ -44,7 +44,7 @@ def generate_launch_description():
     )
 
     bag_play = ExecuteProcess(
-        cmd=["ros2", "bag", "play", bag, "--clock"],
+        cmd=["ros2", "bag", "play", bag, "--clock", "--start-paused"],
         condition=IfCondition(PythonExpression(["'", bag, "' != ''"])),
         output="screen",
     )
@@ -55,8 +55,8 @@ def generate_launch_description():
                 "bag",
                 default_value="",
                 description=(
-                    "Path to a rosbag2 directory. Leave empty to disable "
-                    "automatic playback."
+                    "Path to a rosbag2 directory. Playback starts paused. "
+                    "Leave empty to disable automatic playback."
                 ),
             ),
             DeclareLaunchArgument(

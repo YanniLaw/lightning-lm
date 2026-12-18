@@ -88,7 +88,7 @@ bool LaserMapping::Init(const std::string& config_yaml) {
 
     // esekf init
     ESKF::Options eskf_options;
-    eskf_options.max_iterations_ = fasterlio::NUM_MAX_ITERATIONS;
+    eskf_options.max_iterations_ = max_iterations_;
     eskf_options.epsi_ = 1e-3 * Eigen::Matrix<double, ESKF::state_dim_, 1>::Ones();
     eskf_options.lidar_obs_func_ = [this](NavState &s, ESKF::CustomObservationModel &obs) { LidarObsModel(s, obs); };
     eskf_options.wheelspeed_obs_func_ =
@@ -128,8 +128,8 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         if (!LoadZuptParams(yaml)) {
             return false;
         }
-        fasterlio::NUM_MAX_ITERATIONS = yaml["fasterlio"]["max_iteration"].as<int>();
-        fasterlio::ESTI_PLANE_THRESHOLD = yaml["fasterlio"]["esti_plane_threshold"].as<float>();
+        max_iterations_ = yaml["fasterlio"]["max_iteration"].as<int>();
+        plane_fit_threshold_ = yaml["fasterlio"]["esti_plane_threshold"].as<float>();
 
         filter_size_scan = yaml["fasterlio"]["filter_size_scan"].as<float>();
         filter_size_map_min_ = yaml["fasterlio"]["filter_size_map"].as<float>();
@@ -880,7 +880,7 @@ void LaserMapping::LidarObsModel(NavState& s, ESKF::CustomObservationModel& obs)
                 /// 能找到3个点以上，则估计平面
                 if (point_selected_surf_[i]) {
                     point_selected_surf_[i] =
-                        math::esti_plane(plane_coef_[i], points_near, fasterlio::ESTI_PLANE_THRESHOLD);
+                        math::esti_plane(plane_coef_[i], points_near, plane_fit_threshold_);
                 }
 
                 /// 计算平面阈值

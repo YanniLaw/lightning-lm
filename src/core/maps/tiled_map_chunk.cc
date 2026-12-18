@@ -13,16 +13,17 @@ void MapChunk::AddPoint(const PointType& pt) {
         cloud_.reset(new PointCloudType);
         cloud_->reserve(50000);
     }
-    cloud_->points.emplace_back(pt);
+    cloud_->push_back(pt);
 }
 
-void MapChunk::LoadCloud() {
+bool MapChunk::LoadCloud() {
     if (cloud_ == nullptr) {
         cloud_.reset(new PointCloudType);
     }
-    pcl::io::loadPCDFile(filename_, *cloud_);
-
+    const bool success = pcl::io::loadPCDFile(filename_, *cloud_) == 0 && !cloud_->empty();
+    // A fresh dynamic tile stays resident and can accumulate new points.
     loaded_ = true;
+    return success;
 }
 
 void MapChunk::Unload() {

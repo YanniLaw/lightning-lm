@@ -276,16 +276,40 @@ Original dataset addresses:
 ### Localization Test
 
 1. Real-time localization
-    - Write the map path to `system.map_path` in the yaml file, default is `new_map` (consistent with the mapping
-      default).
-    - Place the vehicle at the mapping starting point.
-    - Start the localization program:
-      ```ros2 run lightning run_loc_online --config ./config/default_nclt.yaml```
-    - Play the bag or input sensor data.
-2. Offline localization
-    - ```ros2 run lightning run_loc_offline --config ./config/default_nclt.yaml --input_bag [bag_file]```
-3. Receiving localization results
-    - The localization program outputs TF topics at the same frequency as the IMU (50-100Hz).
+    - Start the node with `ros2 launch lightning loc_online.launch.py`.
+    - With the robot stopped, load a map with `ros2 service call /localization/load_map lightning/srv/LoadMap "{map_path: ''}"`.
+      An empty request path uses `system.map_path` from the startup YAML. Relative paths use the node's working directory.
+      A successful load starts LIO and shows a map preview when visualization is enabled.
+      LIO processes IMU and LiDAR data while it waits for the initial pose. Global map matching and
+      global pose output stay inactive during this time.
+    - Set the actual IMU pose in `map` with the service below, or use RViz2's `2D Pose Estimate` on `/initialpose`.
+      The first pose uses the running LIO trajectory. If the robot has moved since map loading,
+      stop it and supply its current pose. Success means the initial pose was set. The global pose
+      becomes available after the first valid map observation is accepted by PGO.
+
+    ```bash
+    ros2 service call /localization/set_initial_pose lightning/srv/SetInitialPose \
+      "{pose: {header: {frame_id: map}, pose: {position: {x: 0.0, y: 0.0, z: 0.0}, orientation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}}}}"
+    ```
+
+    RViz2 supplies `z=0` and a yaw-only orientation. These values are passed through as given.
+    Use the service to supply the full 3D pose, including the IMU installation tilt.
+    Stop the robot before setting another pose. A valid reset restarts LIO and IMU initialization on
+    the in-memory map, even if the first match is still pending. If the restart fails, the map
+    stays available. Set the initial pose again to retry.
+    - Loading the active map again returns `Map already loaded` and preserves the trajectory.
+      This also applies to relative paths and symbolic links to the same directory.
+      Loading a different directory starts a new LIO trajectory and waits for its first pose.
+      If preparation fails, the current map and localization remain active.
+2. ROS bag playback
+    - Start `ros2 launch lightning loc_offline.launch.py bag:=/absolute/path/to/bag`.
+    - The player starts paused. Load the map, then resume playback with
+      `ros2 service call /rosbag2_player/resume rosbag2_interfaces/srv/Resume "{}"`.
+      You can set the initial pose while paused or let LIO initialize first and supply the pose at a later stop.
+3. Direct bag-file localization
+    - `ros2 run lightning run_loc_offline --config ./config/default_nclt.yaml --input_bag [bag_file] --map_path ./data/new_map`.
+4. Receiving localization results
+    - Valid localization results publish `map → imu_frame` when `system.pub_tf` is enabled.
 
 ### Debugging on Your Own Device
 

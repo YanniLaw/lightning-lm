@@ -5,6 +5,8 @@
 #include "core/maps/tiled_map.h"
 #include "io/file_io.h"
 
+#include <cmath>
+
 #include <pcl/io/pcd_io.h>
 #include <opencv2/opencv.hpp>
 
@@ -106,14 +108,20 @@ bool TiledMap::SaveToBin(bool only_dynamic, const std::string& index_map_path) {
     return true;
 }
 
-bool TiledMap::LoadMapIndex() {
+bool TiledMap::LoadMapIndex(std::string* error) {
+    const auto fail = [error](const std::string& message) {
+        LOG(ERROR) << message;
+        if (error) {
+            *error = message;
+        }
+        return false;
+    };
     std::ifstream fin(options_.map_path_ + "/index.txt");
     if (!fin) {
-        LOG(ERROR) << "cannot load map index from: " << options_.map_path_;
-        return false;
+        return fail("Cannot read map index " + options_.map_path_ + "/index.txt");
     }
 
-    LOG(INFO) << "loading maps";
+    LOG(INFO) << "loading maps...";
     ClearMap();
 
     bool first_line = true;
@@ -122,7 +130,7 @@ bool TiledMap::LoadMapIndex() {
     UL lock(static_data_mutex_);
     UL lock2(dynamic_data_mutex_);
 
-    while (!fin.eof()) {
+    while (fin) {
         std::string line;
         std::getline(fin, line);
 
@@ -135,7 +143,9 @@ bool TiledMap::LoadMapIndex() {
 
         if (first_line) {
             // 读地图原点
-            ss >> origin_[0] >> origin_[1] >> origin_[2];
+            if (!(ss >> origin_[0] >> origin_[1] >> origin_[2]) || !origin_.allFinite()) {
+                return fail("Invalid map origin in " + options_.map_path_ + "/index.txt");
+            }
             first_line = false;
             continue;
         }
@@ -148,26 +158,36 @@ bool TiledMap::LoadMapIndex() {
         if (reading_fp) {
             /// 读功能点
             std::string name;
-            double data[7];
+            double data[7] = {};
             ss >> name;
             for (int i = 0; i < 7; ++i) {
                 ss >> data[i];
             }
 
-            func_points_.emplace_back(name,
-                                      SE3(Quatd(data[6], data[3], data[4], data[5]), Vec3d(data[0], data[1], data[2])));
+            Quatd rotation(data[6], data[3], data[4], data[5]);
+            const Vec3d translation(data[0], data[1], data[2]);
+            const double rotation_norm = rotation.norm();
+            if (!ss || !translation.allFinite() || !std::isfinite(rotation_norm) || rotation_norm <= 0.0) {
+                return fail("Invalid functional point in " + options_.map_path_ + "/index.txt");
+            }
+            rotation.normalize();
+            func_points_.emplace_back(name, SE3(rotation, translation));
         } else {
             /// 读地图区块
             int id;
             Vec2i grid;
             std::string path;
-            ss >> id >> grid[0] >> grid[1] >> path;
+            if (!(ss >> id >> grid[0] >> grid[1] >> path)) {
+                return fail("Invalid map tile index in " + options_.map_path_ + "/index.txt");
+            }
 
             // 将path改为yaml中配置的路径
             path = options_.map_path_ + "/" + std::to_string(id) + ".pcd";
 
             auto ck = std::make_shared<MapChunk>(id, grid, path);
-            ck->LoadCloud();
+            if (!ck->LoadCloud()) {
+                return fail("Cannot read map tile " + path);
+            }
             static_chunks_.emplace(grid, ck);
             id_to_grid_.emplace(id, grid);
 
@@ -186,13 +206,18 @@ bool TiledMap::LoadMapIndex() {
 
                     if (options_.load_dyn_cloud_) {
                         /// 从硬盘中读点云
-                        dyn_chunk->LoadCloud();
+                        if (!dyn_chunk->LoadCloud()) {
+                            return fail("Cannot read dynamic map tile " + dyn_filename);
+                        }
                     }
                 }
             }
         }
     }
 
+    if (fin.bad() || static_chunks_.empty()) {
+        return fail("Map contains no readable tiles in " + options_.map_path_ + "/index.txt");
+    }
     LOG(INFO) << "loaded chunks: " << static_chunks_.size() << ", fps: " << func_points_.size();
 
     fin.close();
@@ -299,12 +324,23 @@ void TiledMap::AddDynamicCloud(CloudPtr cloud) {
     flag_first_dynamic_scan_ = false;
 }
 
-void TiledMap::LoadOnPose(const SE3& pose) {
+bool TiledMap::HasStaticTileNear(const SE3& pose) const {
+    const Vec2d grid = GridCoordinates(pose.translation().head<2>());
+    UL lock(static_data_mutex_);
+    for (const auto& entry : static_chunks_) {
+        if ((entry.first.cast<double>() - grid).lpNorm<1>() <= options_.load_map_size_ &&
+            entry.second->cloud_ && !entry.second->cloud_->empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TiledMap::LoadOnPose(const SE3& pose) {
     Vec2d p = pose.translation().head<2>();
     auto this_grid = Pos2Grid(p);
     if (last_load_grid_set_ && last_load_grid_ == this_grid) {
-        map_updated_ = false;
-        return;
+        return false;
     }
 
     // 加载近邻范围内的地图
@@ -317,7 +353,7 @@ void TiledMap::LoadOnPose(const SE3& pose) {
         if (n <= options_.load_map_size_) {
             if (loaded_chunks_.find(cp.first) == loaded_chunks_.end()) {
                 /// 载入静态地图
-                map_updated_ = true;
+                needs_map_update_ = true;
                 if (cp.second->cloud_ == nullptr) {
                     cp.second->LoadCloud();  // 载入点云
                 }
@@ -331,7 +367,7 @@ void TiledMap::LoadOnPose(const SE3& pose) {
                 auto new_chunk = std::make_shared<MapChunk>(
                     cp.second->id_, cp.first, options_.map_path_ + "/" + std::to_string(cp.second->id_) + "_dyn.pcd");
                 dynamic_chunks_.emplace(cp.first, new_chunk);
-                dynamic_map_updated_ = true;
+                needs_map_update_ = true;
             } else {
                 /// 如果该区块已经被卸载，那么重新读取该区块点云
                 if (!dyn_iter->second->loaded_) {
@@ -351,14 +387,13 @@ void TiledMap::LoadOnPose(const SE3& pose) {
         int n = abs(d[0]) + abs(d[1]);
         if (n > options_.unload_map_size_) {
             /// 卸载静态地图
-            map_updated_ = true;
+            needs_map_update_ = true;
             // static_chunks_[g]->Unload();
             iter = loaded_chunks_.erase(iter);
 
             auto d = dynamic_chunks_.find(g);
             if (options_.policy_ == DynamicCloudPolicy::SHORT && d != dynamic_chunks_.end()) {
                 dynamic_chunks_[g]->cloud_ = nullptr;
-                dynamic_map_updated_ = true;
             }
 
             if (options_.policy_ == DynamicCloudPolicy::PERSISTENT && d != dynamic_chunks_.end() &&
@@ -385,6 +420,7 @@ void TiledMap::LoadOnPose(const SE3& pose) {
 
     last_load_grid_ = this_grid;
     last_load_grid_set_ = true;
+    return true;
 }
 
 CloudPtr TiledMap::GetAllMap() {
@@ -476,7 +512,8 @@ void TiledMap::ResetDynamicCloud() {
                 auto dyn_chunk = std::make_shared<MapChunk>(id, grid, dyn_filename);
                 dynamic_chunks_.emplace(grid, dyn_chunk);
 
-                if (options_.load_dyn_cloud_) {
+                // LoadOnPose also loads active tiles when startup preload is disabled.
+                if (options_.load_dyn_cloud_ || loaded_chunks_.count(grid) > 0) {
                     /// 从硬盘中读点云
                     dyn_chunk->LoadCloud();
                     init_dy_size++;
@@ -500,7 +537,7 @@ void TiledMap::UpdateDynamicCloud(CloudPtr cloud_world, bool remove_old) {
             continue;
         }
 
-        dynamic_map_updated_ = true;
+        needs_map_update_ = true;
         // 在动态区域增加点云
         Vec2i grid = Pos2Grid(math::ToEigen<float, 2, PointType>(pt));
 

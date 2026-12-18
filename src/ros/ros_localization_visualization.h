@@ -30,6 +30,7 @@ class RosLocalizationVisualization final {
     void PublishScan(const CloudPtr& cloud, const SE3& pose);
     void PublishMap(const std::map<int, CloudPtr>& static_cloud,
                     const std::map<int, CloudPtr>& dynamic_cloud);
+    void Reset();
 
    private:
     static constexpr double kMinPathTranslation = 0.01;

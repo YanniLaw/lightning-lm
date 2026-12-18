@@ -369,6 +369,39 @@ void RosLocalizationVisualization::PublishScan(const CloudPtr& cloud, const SE3&
     }
 }
 
+void RosLocalizationVisualization::Reset() {
+    std::lock_guard<std::mutex> publish_lock(publish_mutex_);
+    nav_msgs::msg::Path path;
+    path.header.frame_id = kMapFrame;
+    path.header.stamp = GetFallbackStamp();
+    visualization_msgs::msg::MarkerArray markers;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fused_path_ = path;
+        lidar_loc_path_ = path;
+        scan_history_.clear();
+        has_latest_data_stamp_ = false;
+        has_local_map_publish_stamp_ = false;
+        has_fused_path_publish_stamp_ = false;
+        has_lidar_loc_path_publish_stamp_ = false;
+        has_fused_pose_ = false;
+        has_lidar_loc_pose_ = false;
+        markers = BuildPoseMarkersLocked(path.header.stamp);
+        fused_marker_published_ = false;
+        lidar_loc_marker_published_ = false;
+    }
+    PointCloudType cloud;
+    cloud.height = 1;
+    const auto empty_cloud = ToPointCloudMessage(cloud, path.header.stamp);
+    current_scan_pub_->publish(empty_cloud);
+    local_map_pub_->publish(empty_cloud);
+    fused_path_pub_->publish(path);
+    lidar_loc_path_pub_->publish(path);
+    if (!markers.markers.empty()) {
+        pose_markers_pub_->publish(markers);
+    }
+}
+
 void RosLocalizationVisualization::PublishMap(const std::map<int, CloudPtr>& static_cloud,
                                                const std::map<int, CloudPtr>& dynamic_cloud) {
     std::lock_guard<std::mutex> publish_lock(publish_mutex_);

@@ -1,0 +1,5 @@
+# Pose of the actual IMU frame in map. Success means the pose was set.
+geometry_msgs/PoseStamped pose
+---
+bool success
+string message

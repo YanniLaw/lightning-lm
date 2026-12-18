@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -16,6 +17,8 @@
 
 /// 预声明
 namespace lightning {
+
+class TiledMap;
 
 namespace loc {
 
@@ -47,13 +50,13 @@ class Localization {
     Localization(Options options = Options());
     ~Localization() = default;
 
-    /**
-     * 初始化，读配置参数
-     * @param yaml_path
-     * @param global_map_path
-     * @param init_reloc_pose
-     */
-    bool Init(const std::string& yaml_path, const std::string& global_map_path);
+    /// 直接读包时可按配置从地图功能点初始化。
+    bool Init(const std::string& yaml_path, const std::string& global_map_path,
+              std::string* error = nullptr);
+    /// 加载地图并启动 LIO，等待外部初值。
+    bool InitWithMap(const std::string& config_path, const std::string& map_path,
+                     std::string* error = nullptr);
+    bool IsCurrentMap(const std::string& map_path) const;
 
     /// Process a transport-independent lidar scan.
     bool ProcessLidar(const CloudPtr& scan);
@@ -63,10 +66,13 @@ class Localization {
 
     // void ProcessOdomMsg(const nav_msgs::msg::Odometry::SharedPtr odom_msg) override;
 
-    /// 由外部设置pose，适用于手动重定位
+    bool IsWaitingForInitialPose() const {
+        return lio_ && initialization_state_ == InitializationState::kWaitingForPose;
+    }
+    bool ValidateInitialPose(const SE3& pose, std::string* error) const;
+    /// 首次设值复用 LIO。重设前调用方需先停止传感器输入。
+    bool SetInitialPose(const SE3& pose, std::string* error);
     void SetExternalPose(const Eigen::Quaterniond& q, const Eigen::Vector3d& t);
-
-    /// TODO: 其他初始化逻辑
 
     /// TODO: 处理odom消息
 
@@ -93,18 +99,24 @@ class Localization {
         recent_pose_callback_ = std::move(callback);
     }
     void SetScanCallback(ScanCallback callback) { scan_callback_ = std::move(callback); }
-    void SetMapUpdateCallback(MapUpdateCallback callback) {
-        map_update_callback_ = std::move(callback);
-    }
+    void SetMapUpdateCallback(MapUpdateCallback callback);
 
     // void SetPathCallback(std::function<void(const nav_msgs::msg::Path& path)>&& callback);
    private:
+    enum class InitializationState { kWaitingForPose, kInitializing, kTracking };
+
+    // 负责初始化并启动定位算法涉及的各个模块
+    bool StartTracking(std::string* error);
+    // 负责停止当前这一轮定位算法并释放相关资源(不会释放地图)
+    void StopTracking();
     void HandleLIOPrediction(const LIOState& state);
     void HandleLIOResult(const LIOResult& result);
 
     /// 模块  ========================================================================================================
     std::mutex global_mutex_;  // 防止处理过程中被重复init
     Options options_;
+    std::string config_path_;
+    std::shared_ptr<TiledMap> map_;
 
     /// 前端
     std::unique_ptr<LIO> lio_ = nullptr;
@@ -119,6 +131,7 @@ class Localization {
     sys::AsyncMessageProcess<CloudPtr> lidar_loc_proc_cloud_;  // lidar loc 处理点云
 
     /// 结果数据 =====================================================================================================
+    std::atomic<InitializationState> initialization_state_{InitializationState::kWaitingForPose};
     LocalizationResult loc_result_;
 
     /// 框架相关

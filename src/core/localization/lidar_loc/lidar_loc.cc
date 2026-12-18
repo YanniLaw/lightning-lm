@@ -1,9 +1,9 @@
 #include <algorithm>
+#include <cmath>
 #include <execution>
 
 #include <pcl/common/transforms.h>
 #include <pcl/filters/passthrough.h>
-#include <pcl/io/pcd_io.h>
 #include <pcl/pcl_base.h>
 #include <pcl/registration/ndt.h>
 
@@ -53,12 +53,65 @@ LidarLoc::~LidarLoc() {
     recover_pose_out_.close();
 }
 
-bool LidarLoc::Init(const std::string& config_path) {
+std::shared_ptr<TiledMap> LidarLoc::LoadMap(const std::string& config_path,
+                                          const std::string& map_path,
+                                          std::string* error) {
     YAML_IO yaml(config_path);
-    options_.map_option_.enable_dynamic_polygon_ = yaml.GetValue<bool>("maps", "with_dyn_area");
-    options_.map_option_.max_pts_in_dyn_chunk_ = yaml.GetValue<int>("maps", "max_pts_dyn_chunk");
-    options_.map_option_.load_map_size_ = yaml.GetValue<int>("maps", "load_map_size");
-    options_.map_option_.unload_map_size_ = yaml.GetValue<int>("maps", "unload_map_size");
+    TiledMap::Options options;
+    options.map_path_ = map_path;
+    options.enable_dynamic_polygon_ = yaml.GetValue<bool>("maps", "with_dyn_area");
+    options.max_pts_in_dyn_chunk_ = yaml.GetValue<int>("maps", "max_pts_dyn_chunk");
+    options.load_map_size_ = yaml.GetValue<int>("maps", "load_map_size");
+    options.unload_map_size_ = yaml.GetValue<int>("maps", "unload_map_size");
+
+    const auto policy = yaml.GetValue<std::string>("maps", "dyn_cloud_policy");
+    if (policy == "short") {
+        options.policy_ = TiledMap::DynamicCloudPolicy::SHORT;
+    } else if (policy == "long") {
+        options.policy_ = TiledMap::DynamicCloudPolicy::LONG;
+    }
+
+    options.delete_when_unload_ = yaml.GetValue<bool>("maps", "delete_when_unload");
+    options.load_dyn_cloud_ = yaml.GetValue<bool>("maps", "load_dyn_cloud");
+    options.save_dyn_when_quit_ = yaml.GetValue<bool>("maps", "save_dyn_when_quit");
+    options.save_dyn_when_unload_ = yaml.GetValue<bool>("maps", "save_dyn_when_unload");
+
+    auto map = std::make_shared<TiledMap>(options);
+    if (!map->LoadMapIndex(error)) {
+        return nullptr;
+    }
+
+    const auto fps = map->GetAllFP();
+    const SE3 preview_pose = fps.empty() ? SE3(Quatd::Identity(), map->GetOrigin()) : fps.front().pose_;
+    if (!map->HasStaticTileNear(preview_pose)) {
+        const std::string message = "Initial map window is empty in " + map_path;
+        LOG(ERROR) << message;
+        if (error) {
+            *error = message;
+        }
+        return nullptr;
+    }
+    map->LoadOnPose(preview_pose);
+
+    // Load the recovery point once, even when this map is reused for a new seed.
+    const std::string recover_pose_path = Options{}.recover_pose_path_;
+    if (PathExists(recover_pose_path)) {
+        std::ifstream fin(recover_pose_path);
+        double data[7] = {0, 0, 0, 0, 0, 0, 1};
+        for (double& value : data) {
+            fin >> value;
+        }
+        if (fin) {
+            map->AddFP(FunctionalPoint("recover",
+                SE3(Quatd(data[6], data[3], data[4], data[5]), Vec3d(data[0], data[1], data[2]))));
+        }
+    }
+    return map;
+}
+
+bool LidarLoc::Init(const std::string& config_path, std::shared_ptr<TiledMap> map,
+                    std::string* error) {
+    YAML_IO yaml(config_path);
 
     options_.update_kf_dis_ = yaml.GetValue<double>("lidar_loc", "update_kf_dis");
     options_.update_lidar_loc_score_ = yaml.GetValue<double>("lidar_loc", "update_lidar_loc_score");
@@ -76,49 +129,20 @@ bool LidarLoc::Init(const std::string& config_path) {
     options_.with_height_ = yaml.GetValue<bool>("loop_closing", "with_height");
     options_.try_self_extrap_ = yaml.GetValue<bool>("lidar_loc", "try_self_extrap");
 
-    lidar_loc::grid_search_angle_step = yaml.GetValue<double>("lidar_loc", "grid_search_angle_step");
-    lidar_loc::grid_search_angle_range = yaml.GetValue<double>("lidar_loc", "grid_search_angle_range");
+    options_.grid_search_angle_step_ = static_cast<int>(yaml.GetValue<double>("lidar_loc", "grid_search_angle_step"));
+    options_.grid_search_angle_range_ = yaml.GetValue<double>("lidar_loc", "grid_search_angle_range");
 
     LOG(INFO) << "min init confidence: " << options_.min_init_confidence_;
 
-    std::string map_policy = yaml.GetValue<std::string>("maps", "dyn_cloud_policy");
-    if (map_policy == "short") {
-        options_.map_option_.policy_ = TiledMap::DynamicCloudPolicy::SHORT;
-    } else if (map_policy == "long") {
-        options_.map_option_.policy_ = TiledMap::DynamicCloudPolicy::LONG;
-    } else if (map_policy == "persistent") {
-        options_.map_option_.policy_ = TiledMap::DynamicCloudPolicy::PERSISTENT;
-    }
-
-    options_.map_option_.delete_when_unload_ = yaml.GetValue<bool>("maps", "delete_when_unload");
-    options_.map_option_.load_dyn_cloud_ = yaml.GetValue<bool>("maps", "load_dyn_cloud");
-    options_.map_option_.save_dyn_when_quit_ = yaml.GetValue<bool>("maps", "save_dyn_when_quit");
-    options_.map_option_.save_dyn_when_unload_ = yaml.GetValue<bool>("maps", "save_dyn_when_unload");
-
-    map_ = std::make_shared<TiledMap>(options_.map_option_);
-    map_->LoadMapIndex();
-
-    auto fps = map_->GetAllFP();
-    if (!fps.empty()) {
-        map_->LoadOnPose(fps.front().pose_);
-        /// 更新一次地图，保证有初始数据
-        UpdateGlobalMap();
-    }
-
-    /// load recover pose if exist
-    if (PathExists(options_.recover_pose_path_)) {
-        std::ifstream fin(options_.recover_pose_path_);
-        double data[7] = {0, 0, 0, 0, 0, 0, 1};
-        for (int i = 0; i < 7; ++i) {
-            fin >> data[i];
+    if (!map || map->NumActiveChunks() == 0) {
+        if (error) {
+            *error = "No active map tiles for localization";
         }
-
-        SE3 pose(Quatd(data[6], data[3], data[4], data[5]), Vec3d(data[0], data[1], data[2]));
-        FunctionalPoint fp_recover;
-        fp_recover.name_ = "recover";
-        fp_recover.pose_ = pose;
-        map_->AddFP(fp_recover);
+        return false;
     }
+    map_ = std::move(map);
+    /// 更新一次地图，保证有初始数据
+    UpdateGlobalMap();
 
     update_map_thread_ = std::thread([this]() { LidarLoc::UpdateMapThread(); });
 
@@ -228,8 +252,8 @@ bool LidarLoc::YawSearch(SE3& pose, double& confidence, CloudPtr input, CloudPtr
     confidence = 0;
     bool yaw_search_success = false;
 
-    int step = lidar_loc::grid_search_angle_step;
-    double radius = lidar_loc::grid_search_angle_range * constant::kDEG2RAD;
+    int step = options_.grid_search_angle_step_;
+    double radius = options_.grid_search_angle_range_ * constant::kDEG2RAD;
     double angle_search_step = 2 * radius / step;
 
     std::vector<double> searched_yaw;
@@ -294,7 +318,6 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     loc_inited_ = Localize(pose_esti, fitness_score, input, output_cloud);
 
     if (loc_inited_) {
-        current_timestamp_ = math::ToSec(input->header.stamp);
         localization_result_.confidence_ = fitness_score;
         current_abs_pose_ = pose_esti;
         localization_result_.pose_ = pose_esti;
@@ -322,10 +345,7 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
         //  定位成功，则清空失败记录
         fp_init_fail_pose_vec_.clear();
     } else {
-        // 添加失败历史记录
         LOG(INFO) << "init failed, score: " << fitness_score;
-        fp_init_fail_pose_vec_.emplace_back(fp_pose);
-        fp_last_tried_time_ = 1e-6 * static_cast<double>(input->header.stamp);
     }
     return loc_inited_;
 }
@@ -363,6 +383,7 @@ bool LidarLoc::TryOtherSolution(CloudPtr input, SE3& pose) {
 }
 
 bool LidarLoc::UpdateGlobalMap() {
+    UL lock(match_mutex_);
     NDTType::Ptr ndt(new NDTType());
     ndt->setResolution(1.0);
     ndt->setNeighborhoodSearchMethod(pclomp::DIRECT7);
@@ -373,7 +394,6 @@ bool LidarLoc::UpdateGlobalMap() {
     map_->SetNewTargetForNDT(ndt);
     ndt->initCompute();
 
-    UL lock(match_mutex_);
     pcl_ndt_ = ndt;
 
     if (!loc_inited_) {
@@ -410,18 +430,33 @@ bool LidarLoc::UpdateGlobalMap() {
 void LidarLoc::UpdateMapThread() {
     LOG(INFO) << "UpdateMapThread thread is running";
     while (!update_map_quit_) {
-        if (map_->MapUpdated() || map_->DynamicMapUpdated()) {
+        if (map_->CheckAndClearMapUpdate()) {
             UpdateGlobalMap();
 
-            if (map_update_callback_) {
-                const auto static_cloud = map_->GetStaticCloud();
-                const auto dynamic_cloud = map_->GetDynamicCloud();
-                map_update_callback_(static_cloud, dynamic_cloud);
-            }
-
-            map_->CleanMapUpdate();
+            NotifyMapUpdate();
         }
         usleep(10000);
+    }
+}
+
+void LidarLoc::SetMapUpdateCallback(MapUpdateCallback callback) {
+    {
+        UL lock(map_callback_mutex_);
+        map_update_callback_ = std::move(callback);
+    }
+    if (map_) {
+        NotifyMapUpdate();
+    }
+}
+
+void LidarLoc::NotifyMapUpdate() {
+    MapUpdateCallback callback;
+    {
+        UL lock(map_callback_mutex_);
+        callback = map_update_callback_;
+    }
+    if (callback) {
+        callback(map_->GetStaticCloud(), map_->GetDynamicCloud());
     }
 }
 
@@ -432,12 +467,15 @@ void LidarLoc::SetInitialPose(SE3 init_pose) {
 
     initial_pose_set_ = true;
     initial_pose_ = init_pose;
-    LOG(INFO) << "Set initial pose is: " << initial_pose_.translation().transpose();
+    LOG(INFO) << "Set initial pose is: " << initial_pose_.translation().transpose()
+              << ", quaternion (x y z w): " << initial_pose_.unit_quaternion().coeffs().transpose();
 }
 
 void LidarLoc::Align(const CloudPtr& input) {
     // 输入必须非空
     assert(input != nullptr);
+    // Finish the current alignment before accepting a new initial pose.
+    UL initial_pose_lock(initial_pose_mutex_);
 
     // 点云去畸变定到了结束时间，所以该点云的定位也是到结束时间的
     double current_time = math::ToSec(input->header.stamp) + lo::lidar_time_interval;
@@ -475,13 +513,22 @@ void LidarLoc::Align(const CloudPtr& input) {
 
     /// 2. 初始化处理
     if (!loc_inited_) {
-        UL lock_init(initial_pose_mutex_);
         LOG(INFO) << "initing lidarloc";
         SetInitRltState();
 
+        const auto try_initial_pose = [this, &input](const SE3& pose) {
+            if (!map_->HasStaticTileNear(pose)) {
+                return false;
+            }
+            // Initialization searches can jump across tiles in a single scan.
+            if (map_->LoadOnPose(pose)) {
+                UpdateGlobalMap();
+            }
+            return InitWithFP(input, pose);
+        };
         if (initial_pose_set_) {
             /// 尝试在给定点初始化
-            if (InitWithFP(input, initial_pose_)) {
+            if (try_initial_pose(initial_pose_)) {
                 LOG(INFO) << "init with external pose: " << initial_pose_.translation().transpose();
                 initial_pose_set_ = false;
                 return;
@@ -509,8 +556,7 @@ void LidarLoc::Align(const CloudPtr& input) {
             auto all_fps = map_->GetAllFP();
             bool fp_init_success = false;
             for (const auto& fp : all_fps) {
-                map_->LoadOnPose(fp.pose_);
-                if (InitWithFP(input, fp.pose_)) {
+                if (try_initial_pose(fp.pose_)) {
                     LOG(INFO) << "init with fp: " << fp.name_;
                     fp_init_success = true;
                     break;
@@ -818,24 +864,18 @@ bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_p
 }
 
 bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res) {
+    confidence = 0.0;
     Eigen::Matrix4f trans;
-    bool loc_success = false;
     Eigen::Matrix4f guess_pose = pose.matrix().cast<float>();
 
     LOG(INFO) << "loc from: " << pose.translation().transpose();
 
-    if (pcl_ndt_->getInputTarget() == nullptr) {
-        LOG(INFO) << "lidar loc target is null, skip";
-        return false;
-    }
-
     UL lock(match_mutex_);
-    NDTType::Ptr ndt = nullptr;
-
-    if (use_rough_res) {
-        ndt = pcl_ndt_rough_;
-    } else {
-        ndt = pcl_ndt_;
+    const auto& ndt = use_rough_res ? pcl_ndt_rough_ : pcl_ndt_;
+    const auto& tgt = ndt->getInputTarget();
+    if (!tgt || tgt->empty()) {
+        LOG(INFO) << "LiDAR localization target is empty";
+        return false;
     }
 
     ndt->setInputSource(input);
@@ -843,15 +883,15 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
     trans = ndt->getFinalTransformation();
     confidence = ndt->getTransformationProbability();
 
-    auto tgt = ndt->getInputTarget();
-    if (!tgt->empty()) {
-        pcl::io::savePCDFile("./data/tgt.pcd", *tgt);
+    if (!trans.allFinite()) {
+        LOG(WARNING) << "Non-finite localization transform";
+        return false;
     }
 
-    if (loc_inited_ == false && confidence > options_.min_init_confidence_) {
-        loc_success = true;
-    } else {
-        loc_success = true;
+    if (!loc_inited_ && (!std::isfinite(confidence) || confidence <= options_.min_init_confidence_)) {
+        LOG(INFO) << "Localization initialization score " << confidence
+                  << " did not exceed " << options_.min_init_confidence_;
+        return false;
     }
 
     if (options_.enable_icp_adjust_ && loc_inited_) {
@@ -885,9 +925,8 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
     q_3d.normalize();
     pose = SE3(q_3d, t_3d);
 
-    LOG(INFO) << "confidence: " << confidence << ", t: " << t_3d.transpose() << ", succ: " << loc_success;
-
-    return loc_success;
+    LOG(INFO) << "confidence: " << confidence << ", t: " << t_3d.transpose() << ", succ: 1";
+    return true;
 }
 
 bool LidarLoc::CheckStatic(double timestamp) {
@@ -979,14 +1018,15 @@ bool LidarLoc::AssignDRPose(double timestamp) {
 }
 
 void LidarLoc::Finish() {
-    if (map_) {
+    if (update_map_thread_.joinable()) {
         LOG(INFO) << "saving maps";
         update_map_quit_ = true;
         update_map_thread_.join();
 
         /// 永久保存时，再存储地图
-        if (options_.map_option_.policy_ == TiledMap::DynamicCloudPolicy::PERSISTENT &&
-            options_.map_option_.save_dyn_when_quit_ && !has_set_pose_) {
+        const auto& map_options = map_->GetOptions();
+        if (map_options.policy_ == TiledMap::DynamicCloudPolicy::PERSISTENT &&
+            map_options.save_dyn_when_quit_ && !has_set_pose_) {
             map_->SaveToBin(true);
             LOG(INFO) << "dynamic maps saved";
         }
