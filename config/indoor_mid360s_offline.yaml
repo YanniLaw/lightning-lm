@@ -167,6 +167,8 @@ descriptor:
 
 ### localization ================================================================================================
 lidar_loc:
+  ndt_resolution: 1.0        # 初始化精匹配和正常跟踪的体素边长（m）
+  ndt_rough_resolution: 2.0  # 初始化粗匹配的体素边长（m）
   enable_dynamic_polygon: false
   enable_parking_static: true
   enable_icp_adjust: false
@@ -175,8 +177,9 @@ lidar_loc:
   filter_z_max: 30.0
   filter_z_min: -1.0
   force_2d: false
-  grid_search_angle_range: 180.0
-  grid_search_angle_step: 60
+  enable_yaw_search: true  # 初始化时搜索航向，关闭时直接用给定位姿精匹配
+  yaw_search_range_deg: 30.0  # 初始航向两侧的搜索范围，180 表示全圆
+  yaw_search_count: 5  # 候选数，局部搜索取奇数，设为 1 时直接精匹配
   lidar_loc_odom_th: 0.5
   init_with_fp: false
   min_init_confidence: 1.8

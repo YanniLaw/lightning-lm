@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cmath>
-#include <execution>
 
 #include <pcl/common/transforms.h>
 #include <pcl/filters/passthrough.h>
@@ -21,7 +20,7 @@ namespace lightning::loc {
 
 LidarLoc::LidarLoc(LidarLoc::Options options) : options_(options) {
     pcl_ndt_.reset(new NDTType());
-    pcl_ndt_->setResolution(1.0);
+    pcl_ndt_->setResolution(options_.ndt_resolution_);
     pcl_ndt_->setNeighborhoodSearchMethod(pclomp::DIRECT7);
     pcl_ndt_->setOulierRatio(0.45);
     pcl_ndt_->setStepSize(0.1);
@@ -30,7 +29,7 @@ LidarLoc::LidarLoc(LidarLoc::Options options) : options_(options) {
     pcl_ndt_->setNumThreads(4);
 
     pcl_ndt_rough_.reset(new NDTType());
-    pcl_ndt_rough_->setResolution(5.0);
+    pcl_ndt_rough_->setResolution(options_.ndt_rough_resolution_);
     pcl_ndt_rough_->setNeighborhoodSearchMethod(pclomp::DIRECT7);
     pcl_ndt_rough_->setStepSize(0.1);
     pcl_ndt_rough_->setMaximumIterations(4);
@@ -116,6 +115,8 @@ bool LidarLoc::Init(const std::string& config_path, std::shared_ptr<TiledMap> ma
     options_.update_kf_dis_ = yaml.GetValue<double>("lidar_loc", "update_kf_dis");
     options_.update_lidar_loc_score_ = yaml.GetValue<double>("lidar_loc", "update_lidar_loc_score");
     const auto lidar_loc = yaml.GetValue<YAML::Node>("lidar_loc");
+    options_.ndt_resolution_ = lidar_loc["ndt_resolution"].as<float>(options_.ndt_resolution_);
+    options_.ndt_rough_resolution_ = lidar_loc["ndt_rough_resolution"].as<float>(options_.ndt_rough_resolution_);
     options_.min_init_confidence_ = lidar_loc["min_init_confidence"].as<float>();
     options_.min_tracking_confidence_ =
         lidar_loc["min_tracking_confidence"].as<double>(options_.min_tracking_confidence_);
@@ -132,10 +133,14 @@ bool LidarLoc::Init(const std::string& config_path, std::shared_ptr<TiledMap> ma
     options_.with_height_ = yaml.GetValue<bool>("loop_closing", "with_height");
     options_.try_self_extrap_ = yaml.GetValue<bool>("lidar_loc", "try_self_extrap");
 
-    options_.grid_search_angle_step_ = static_cast<int>(yaml.GetValue<double>("lidar_loc", "grid_search_angle_step"));
-    options_.grid_search_angle_range_ = yaml.GetValue<double>("lidar_loc", "grid_search_angle_range");
+    options_.enable_yaw_search_ = lidar_loc["enable_yaw_search"].as<bool>(options_.enable_yaw_search_);
+    if (options_.enable_yaw_search_) {
+        options_.yaw_search_range_deg_ = lidar_loc["yaw_search_range_deg"].as<double>();
+        options_.yaw_search_count_ = lidar_loc["yaw_search_count"].as<int>();
+    }
 
-    LOG(INFO) << "min init confidence: " << options_.min_init_confidence_
+    LOG(INFO) << "NDT resolution: " << options_.ndt_resolution_ << " m, rough: "
+              << options_.ndt_rough_resolution_ << " m, min init confidence: " << options_.min_init_confidence_
               << ", min tracking confidence: " << options_.min_tracking_confidence_;
 
     if (!map || map->NumActiveChunks() == 0) {
@@ -248,66 +253,66 @@ bool LidarLoc::ProcessLO(const NavState& state) {
 }
 
 bool LidarLoc::YawSearch(SE3& pose, double& confidence, CloudPtr input, CloudPtr output) {
-    SE3 init_pose = pose;
-    auto RPYXYZ = math::SE3ToRollPitchYaw(init_pose);
-    double init_yaw = RPYXYZ.yaw;
+    const int count = options_.yaw_search_count_;
+    const double radius = options_.yaw_search_range_deg_ * constant::kDEG2RAD;
+    if (count > 1 && radius > 0.0) {
+        auto RPYXYZ = math::SE3ToRollPitchYaw(pose);
+        double init_yaw = RPYXYZ.yaw;
 
-    confidence = 0;
-    bool yaw_search_success = false;
+        // 局部搜索包含两端，全圆搜索避免重复采样同一方向。
+        const bool full_circle = options_.yaw_search_range_deg_ >= 180.0;
+        const double angle_search_step = full_circle ? 2 * M_PI / count : 2 * radius / (count - 1);
+        const double start_yaw = init_yaw - (full_circle ? (count / 2) * angle_search_step : radius);
 
-    int step = options_.grid_search_angle_step_;
-    double radius = options_.grid_search_angle_range_ * constant::kDEG2RAD;
-    double angle_search_step = 2 * radius / step;
+        std::vector<double> searched_yaw;
+        std::vector<double> scores(count);
+        std::vector<int> index;
+        std::vector<SE3> pose_opti(count);
 
-    std::vector<double> searched_yaw;
-    std::vector<double> scores(step);
-    std::vector<int> index;
-    std::vector<SE3> pose_opti(step);
+        for (int i = 0; i < count; ++i) {
+            double search_yaw = start_yaw + i * angle_search_step;
+            searched_yaw.emplace_back(search_yaw);
+            index.emplace_back(i);
+        }
 
-    for (int i = 0; i < step; ++i) {
-        double search_yaw = init_yaw + i * angle_search_step - radius;
-        searched_yaw.emplace_back(search_yaw);
-        index.emplace_back(i);
+        LOG(INFO) << "Yaw search: initial yaw " << init_yaw * constant::kRAD2DEG << " deg, candidates: " << count
+                  << ", step: " << angle_search_step * constant::kRAD2DEG << " deg";
+
+        /// 粗分辨率
+        std::for_each(index.begin(), index.end(), [&](int i) {
+            double fitness_score = 0;
+            RPYXYZ.yaw = searched_yaw[i];
+            SE3 pose_esti = math::XYZRPYToSE3(RPYXYZ);
+
+            if (!Localize(pose_esti, fitness_score, input, output, true)) {
+                return;
+            }
+
+            scores[i] = fitness_score;
+            pose_opti[i] = pose_esti;
+        });
+
+        // find best match
+        auto best_score_idx = std::max_element(scores.begin(), scores.end()) - scores.begin();
+        confidence = scores.at(best_score_idx);
+        if (confidence <= options_.min_init_confidence_) {
+            return false;
+        }
+        LOG(INFO) << "Best yaw candidate: offset " << (searched_yaw[best_score_idx] - init_yaw) * constant::kRAD2DEG
+                  << " deg, rough score: " << confidence;
+        pose = pose_opti.at(best_score_idx);
     }
-
-    LOG(INFO) << "init yaw: " << init_yaw << ", p: " << RPYXYZ.pitch << ", ro: " << RPYXYZ.roll << ", search from "
-              << searched_yaw.front() << " to " << searched_yaw.back();
-
-    /// 粗分辨率
-    std::for_each(index.begin(), index.end(), [&](int i) {
-        double fitness_score = 0;
-        RPYXYZ.yaw = searched_yaw[i];
-        SE3 pose_esti = math::XYZRPYToSE3(RPYXYZ);
-
-        Localize(pose_esti, fitness_score, input, output, true);
-
-        scores[i] = fitness_score;
-        pose_opti[i] = pose_esti;
-    });
-
-    // find best match
-    auto best_score_idx = std::max_element(scores.begin(), scores.end()) - scores.begin();
-    confidence = scores.at(best_score_idx);
-    pose = pose_opti.at(best_score_idx);
 
     /// 高分辨率
-    if (confidence > options_.min_init_confidence_) {
-        Localize(pose, confidence, input, output, false);
+    if (!Localize(pose, confidence, input, output, false)) {
+        return false;
     }
 
-    if (confidence > options_.min_init_confidence_) {
-        LOG(INFO) << "init success, score: " << confidence << ", th=" << options_.min_init_confidence_;
-        Eigen::Vector3d suc_translation = pose.translation();
-        Eigen::Matrix3d suc_rotation_matrix = pose.rotationMatrix();
-        double suc_x = suc_translation.x();
-        double suc_y = suc_translation.y();
-        double suc_yaw = atan2(suc_rotation_matrix(1, 0), suc_rotation_matrix(0, 0));
-        LOG(INFO) << "localization init success, pose: " << suc_x << ", " << suc_y << ", " << suc_yaw
-                  << ", conf: " << confidence;
-        yaw_search_success = true;
-    }
-
-    return yaw_search_success;
+    LOG(INFO) << "init success, score: " << confidence << ", th=" << options_.min_init_confidence_;
+    const auto init_pose = math::SE3ToRollPitchYaw(pose);
+    LOG(INFO) << "localization init success, pose: " << init_pose.x << ", " << init_pose.y << ", " << init_pose.yaw
+              << ", conf: " << confidence;
+    return true;
 }
 
 bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
@@ -317,8 +322,11 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     double fitness_score;
     SE3 pose_esti = fp_pose;
     CloudPtr output_cloud(new PointCloudType);
-    // loc_inited_ = YawSearch(pose_esti, fitness_score, input, output_cloud);
-    loc_inited_ = Localize(pose_esti, fitness_score, input, output_cloud);
+    if (options_.enable_yaw_search_) {
+        loc_inited_ = YawSearch(pose_esti, fitness_score, input, output_cloud);
+    } else {
+        loc_inited_ = Localize(pose_esti, fitness_score, input, output_cloud);
+    }
 
     if (loc_inited_) {
         UL lock(result_mutex_);
@@ -379,7 +387,7 @@ bool LidarLoc::TryOtherSolution(CloudPtr input, SE3& pose) {
 bool LidarLoc::UpdateGlobalMap() {
     UL lock(match_mutex_);
     NDTType::Ptr ndt(new NDTType());
-    ndt->setResolution(1.0);
+    ndt->setResolution(options_.ndt_resolution_);
     ndt->setNeighborhoodSearchMethod(pclomp::DIRECT7);
     ndt->setStepSize(0.1);
     ndt->setMaximumIterations(4);
@@ -392,7 +400,7 @@ bool LidarLoc::UpdateGlobalMap() {
 
     if (!loc_inited_) {
         NDTType::Ptr ndt_rough(new NDTType());
-        ndt_rough->setResolution(5.0);
+        ndt_rough->setResolution(options_.ndt_rough_resolution_);
         ndt_rough->setNeighborhoodSearchMethod(pclomp::DIRECT7);
         ndt_rough->setStepSize(0.1);
         ndt_rough->setMaximumIterations(4);

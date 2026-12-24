@@ -40,10 +40,13 @@ class LidarLoc {
         bool try_self_extrap_ = false;                 // 是否尝试自己的外推pose
         bool with_height_ = true;                      // 建图期间是否带有高度约束？
         bool force_2d_ = true;                         // 强制在2D空间
+        float ndt_resolution_ = 1.0F;                  // 精匹配和正常跟踪的体素边长（m）
+        float ndt_rough_resolution_ = 5.0F;            // 初始化粗匹配的体素边长（m）
         float min_init_confidence_ = 0.1;              // 初始化时要求的最小分值
         double min_tracking_confidence_ = 1.8;        // 正常跟踪时要求的最小 NDT 分值
-        int grid_search_angle_step_ = 20;
-        double grid_search_angle_range_ = 20.0;
+        bool enable_yaw_search_ = true;                // 初始化时是否搜索航向
+        double yaw_search_range_deg_ = 30.0;           // 初始航向两侧的搜索范围（度）
+        int yaw_search_count_ = 5;                     // 候选航向数，设为 1 时直接精匹配
         bool init_with_fp_ = true;                     // 是否使用功能点进行初始化
         bool enable_parking_static_ = false;           // 是否在静止时输出固定位置
         bool enable_icp_adjust_ = false;               // 是否使用icp调整ndt匹配结果提高定位精度
@@ -179,9 +182,7 @@ class LidarLoc {
     void UpdateMapThread();
     void NotifyMapUpdate();
 
-    /**
-     * 使用网格搜索best yaw
-     */
+    // 对称搜索初始航向，只对得分最高的有效候选做精匹配。
     bool YawSearch(SE3& pose, double& confidence, CloudPtr input, CloudPtr output);
 
     bool CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_posi);
