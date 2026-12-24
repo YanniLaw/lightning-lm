@@ -164,6 +164,8 @@ bool Localization::ProcessLidar(const CloudPtr& scan) {
     return true;
 }
 
+// 接收 IMU 高频预测状态，支持实时位姿输出
+// 即使还没有设置全局初始位姿，也需要提前积累局部相对运动数据
 void Localization::HandleLIOPrediction(const LIOState& state) {
     NavState nav_state;
     if (!ConvertToNavState(state, nav_state) || !lidar_loc_ || !pgo_) {
@@ -174,14 +176,15 @@ void Localization::HandleLIOPrediction(const LIOState& state) {
     pgo_->ProcessDR(nav_state);
 }
 
+// 接收雷达校正后的局部位姿，筛选地图匹配点云
 void Localization::HandleLIOResult(const LIOResult& result) {
     if (!lidar_loc_ || !pgo_) {
         return;
     }
     const auto state = initialization_state_.load();
     const bool initializing = state == InitializationState::kInitializing;
-    if (result.update_type != LIOUpdateType::kScanMatched &&
-        !(initializing && result.update_type == LIOUpdateType::kZeroVelocity)) {
+    const bool parking = result.update_type == LIOUpdateType::kZeroVelocity;
+    if (!parking && result.update_type != LIOUpdateType::kScanMatched) {
         return;
     }
 
@@ -190,6 +193,7 @@ void Localization::HandleLIOResult(const LIOResult& result) {
         return;
     }
 
+    lidar_odom_state.is_parking_ = parking;
     lidar_loc_->ProcessLO(lidar_odom_state);
     pgo_->ProcessLidarOdom(lidar_odom_state);
 
@@ -197,7 +201,9 @@ void Localization::HandleLIOResult(const LIOResult& result) {
     if (state == InitializationState::kWaitingForPose) {
         return;
     }
-    if (!initializing && options_.loc_on_kf_ && !result.keyframe_selected) {
+    // ZUPT 不产生关键帧，静止状态切换时仍需通知定位线程。
+    const bool parking_changed = parking != last_scan_parked_;
+    if (!initializing && options_.loc_on_kf_ && !result.keyframe_selected && !parking_changed) {
         return;
     }
 
@@ -207,10 +213,10 @@ void Localization::HandleLIOResult(const LIOResult& result) {
         return;
     }
 
+    last_scan_parked_ = !initializing && parking;
     auto scan = std::make_shared<PointCloudType>(*projected_cloud);
     if (options_.online_mode_) {
-        if (initializing) {
-            // The first match can use a stationary scan before another keyframe is selected.
+        if (initializing || parking_changed) {
             lidar_loc_proc_cloud_.CleanSkipCnt();
         }
         lidar_loc_proc_cloud_.AddMessage(std::move(scan));
@@ -219,6 +225,7 @@ void Localization::HandleLIOResult(const LIOResult& result) {
     }
 }
 
+// 执行地图匹配，提供全局定位观测并触发 PGO 优化
 void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
     if (!lidar_loc_->ProcessCloud(scan_undist)) {
         return;
@@ -229,7 +236,7 @@ void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
         initialization_state_ = InitializationState::kTracking;
     }
 
-    if (scan_callback_ && initialization_state_ == InitializationState::kTracking) {
+    if (scan_callback_ && res.lidar_loc_valid_ && initialization_state_ == InitializationState::kTracking) {
         // The cloud is in the actual IMU frame; pose is T_WI.
         scan_callback_(scan_undist, res.pose_);
     }
@@ -324,6 +331,7 @@ void Localization::StopTracking() {
     last_imu_time_ = 0;
     last_odom_time_ = 0;
     last_cloud_time_ = 0;
+    last_scan_parked_ = false;
     initialization_state_ = InitializationState::kWaitingForPose;
 }
 

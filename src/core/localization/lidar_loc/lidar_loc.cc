@@ -115,7 +115,10 @@ bool LidarLoc::Init(const std::string& config_path, std::shared_ptr<TiledMap> ma
 
     options_.update_kf_dis_ = yaml.GetValue<double>("lidar_loc", "update_kf_dis");
     options_.update_lidar_loc_score_ = yaml.GetValue<double>("lidar_loc", "update_lidar_loc_score");
-    options_.min_init_confidence_ = yaml.GetValue<float>("lidar_loc", "min_init_confidence");
+    const auto lidar_loc = yaml.GetValue<YAML::Node>("lidar_loc");
+    options_.min_init_confidence_ = lidar_loc["min_init_confidence"].as<float>();
+    options_.min_tracking_confidence_ =
+        lidar_loc["min_tracking_confidence"].as<double>(options_.min_tracking_confidence_);
 
     // options_.filter_z_min_ = yaml.GetValue<double>("lidar_loc", "filter_z_min");
     // options_.filter_z_max_ = yaml.GetValue<double>("lidar_loc", "filter_z_max");
@@ -132,7 +135,8 @@ bool LidarLoc::Init(const std::string& config_path, std::shared_ptr<TiledMap> ma
     options_.grid_search_angle_step_ = static_cast<int>(yaml.GetValue<double>("lidar_loc", "grid_search_angle_step"));
     options_.grid_search_angle_range_ = yaml.GetValue<double>("lidar_loc", "grid_search_angle_range");
 
-    LOG(INFO) << "min init confidence: " << options_.min_init_confidence_;
+    LOG(INFO) << "min init confidence: " << options_.min_init_confidence_
+              << ", min tracking confidence: " << options_.min_tracking_confidence_;
 
     if (!map || map->NumActiveChunks() == 0) {
         if (error) {
@@ -172,11 +176,9 @@ bool LidarLoc::ProcessCloud(CloudPtr cloud_input) {
 }
 
 NavState LidarLoc::GetState() {
-    UL lock_res(result_mutex_);
-    NavState ns;
-    ns.SetPose(current_abs_pose_);
-    ns.timestamp_ = current_timestamp_;
-    ns.confidence_ = current_score_;
+    const auto result = GetLocalizationResult();
+    NavState ns = result.ToNavState();
+    ns.pose_is_ok_ = result.lidar_loc_valid_;
 
     UL lock(lo_pose_mutex_);
     if (!lo_pose_queue_.empty()) {
@@ -187,6 +189,7 @@ NavState LidarLoc::GetState() {
     return ns;
 }
 
+// 处理里程计预测（Dead Reckoning）数据，更新 DR 队列并进行时间顺序检查
 bool LidarLoc::ProcessDR(const NavState& state) {
     // 未初始化成功的数据不接收
     if (!state.pose_is_ok_) {
@@ -318,6 +321,7 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     loc_inited_ = Localize(pose_esti, fitness_score, input, output_cloud);
 
     if (loc_inited_) {
+        UL lock(result_mutex_);
         localization_result_.confidence_ = fitness_score;
         current_abs_pose_ = pose_esti;
         localization_result_.pose_ = pose_esti;
@@ -325,22 +329,12 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
         localization_result_.lidar_loc_valid_ = true;
         localization_result_.status_ = LocalizationStatus::GOOD;
 
-        last_abs_pose_set_ = true;
-        last_abs_pose_ = pose_esti;
+        UpdateState();
 
         current_score_ = fitness_score;
         LOG(INFO) << "fitness_score is: " << fitness_score << ", global_pose is: " << fp_pose.translation().transpose();
         LOG(INFO) << " [Loc init pose]: " << last_abs_pose_.translation().transpose();
         map_height_ = fp_pose.translation()[2];
-
-        if (current_lo_pose_set_) {
-            // 设置上一次的相对定位结果
-            last_lo_pose_ = current_lo_pose_;
-            last_lo_pose_set_ = true;
-
-            last_dr_pose_ = current_dr_pose_;
-            last_dr_pose_set_ = true;
-        }
 
         //  定位成功，则清空失败记录
         fp_init_fail_pose_vec_.clear();
@@ -488,6 +482,7 @@ void LidarLoc::Align(const CloudPtr& input) {
         LOG(WARNING) << "assign LO pose failed";
     }
 
+    /// 获取当前时刻对应的 DR 局部位姿
     if (!AssignDRPose(current_time)) {
         LOG(WARNING) << "assign DR pose failed";
     }
@@ -495,13 +490,21 @@ void LidarLoc::Align(const CloudPtr& input) {
     /// 1. 车辆静止处理
     if (parking_ && loc_inited_) {
         LOG(INFO) << "车辆静止，不做匹配";
-
-        UpdateState(input);
-        current_abs_pose_ = last_abs_pose_;
-        lidar_loc_pose_queue_.emplace_back(current_time, current_abs_pose_);
-
         UL lock(result_mutex_);
         localization_result_.timestamp_ = current_time;
+        // 不确定这句话是否有帮助！
+        if (!localization_result_.lidar_loc_valid_) {
+            return;
+        }
+
+        // 只更新时间戳并保持之前的定位结果，跳过本次 NDT 匹配
+        // 减少静止期间不必要的点云匹配计算 以及 由于点云噪声造成的定位抖动
+        current_abs_pose_ = last_abs_pose_;
+        lidar_loc_pose_queue_.emplace_back(current_time, current_abs_pose_);
+        if (lidar_loc_pose_queue_.size() > 1000) {
+            lidar_loc_pose_queue_.pop_front();
+        }
+
         localization_result_.pose_ = current_abs_pose_;
 
         if (options_.enable_parking_static_) {
@@ -605,7 +608,7 @@ void LidarLoc::Align(const CloudPtr& input) {
         if (math::PoseInterp<TimedPose>(
                 current_time, lidar_loc_pose_queue_, [](const TimedPose& p) { return p.timestamp_; },
                 [](const TimedPose& p) { return p.pose_; }, pred, match, 2.0)) {
-            guess_from_self = pred;
+            guess_from_self = pred; // 历史地图定位结果外推， 用于后面本次定位结果的平滑性检查
         }
     }
 
@@ -644,12 +647,16 @@ void LidarLoc::Align(const CloudPtr& input) {
     SE3 current_pose_esti = guess_from_lo;
     bool loc_success_lo, loc_success_self, loc_success_dr;
     loc_success_lo = loc_success_self = loc_success_dr = false;
-    bool loc_success = false;
 
     /// 注意load on pose存在滞后，优先load on DR
+    /// 更新当前地图匹配区域
     map_->LoadOnPose(guess_from_lo);
 
     loc_success_lo = Localize(current_pose_esti, fitness_score, input, output_cloud);  // LO 那个肯定会算
+    if (!loc_success_lo) {
+        HandleMatchFailure(guess_from_lo, fitness_score);
+        return;
+    }
     double score_lo = fitness_score;
 
     SE3 res_of_lo = current_pose_esti;
@@ -670,9 +677,11 @@ void LidarLoc::Align(const CloudPtr& input) {
     //     }
     // }
 
+    // 对NDT 匹配结果进行修正，实际上是在 SE(3) 上进行位姿插值
+    // 这样的设计可以减小 NDT 匹配产生的瞬时抖动，但也会降低对 LIO 累积漂移的纠正速度
     // 用纯激光定位有点太抖了，加一些权重
-    Vec6d delta = (guess_from_lo.inverse() * current_pose_esti).log();
-    SE3 esti_balanced = guess_from_lo * SE3::exp(delta * 0.1);
+    Vec6d delta = (guess_from_lo.inverse() * current_pose_esti).log(); // 计算LO预测位姿与NDT估计位姿之间的差异，通过对数映射转换到李代数
+    SE3 esti_balanced = guess_from_lo * SE3::exp(delta * 0.1); // 对差异进行加权修正(这里将修正量缩小至10%)，得到平衡后的估计位姿
     current_pose_esti = esti_balanced;
 
     // double score_self = 0;
@@ -715,37 +724,18 @@ void LidarLoc::Align(const CloudPtr& input) {
     current_abs_pose_ = current_pose_esti;
     current_score_ = fitness_score;
     double delta_rel_abs_pose = 0;
-    bool lidar_loc_odom_valid = true;
-
-    if (loc_success_lo || loc_success_self || loc_success_dr) {
-        loc_success = true;
-    } else {
-        LOG(INFO) << "loc success is false.";
-    }
-
-    if (loc_success) {
-        lidar_loc_odom_valid = CheckLidarOdomValid(current_pose_esti, delta_rel_abs_pose);
-        last_timestamp_ = current_timestamp_;  // 成功时，更新上一时刻激光定位时间
-        match_fail_count_ = 0;
-    } else {
-        current_score_ = fitness_score;
-        LOG(WARNING) << "localization failed! score: " << current_score_;
-
-        ///  若连续3帧匹配失败就设一个大分值
-        ++match_fail_count_;
-    }
+    const bool loc_success = loc_success_lo || loc_success_self || loc_success_dr;
+    const bool lidar_loc_odom_valid = CheckLidarOdomValid(current_pose_esti, delta_rel_abs_pose);
 
     /// 确定激光定位是否满足平滑性要求
     Vec3d dpred = current_abs_pose_.translation() - guess_from_self.translation();
+    bool smooth;
     if (fabs(dpred[0]) < 0.5 && fabs(dpred[1]) < 0.5 &&
         (current_abs_pose_.so3().inverse() * guess_from_self.so3()).log().norm() < 2.0 * M_PI / 180.0) {
-        localization_result_.lidar_loc_smooth_flag_ = true;
+        smooth = true;
     } else {
-        localization_result_.lidar_loc_smooth_flag_ = false;
+        smooth = false;
     }
-
-    localization_result_.lidar_loc_odom_reliable_ = lo_reliable_;
-    localization_result_.is_parking_ = false;
 
     // if (ui_) {
     //     ui_->UpdatePredictPose(guess_from_lo);
@@ -756,24 +746,17 @@ void LidarLoc::Align(const CloudPtr& input) {
         UL lock(result_mutex_);
         localization_result_.timestamp_ = current_timestamp_;
         localization_result_.confidence_ = fitness_score;
-        if (match_fail_count_ < 100) {
-            localization_result_.lidar_loc_valid_ = true;
-            localization_result_.status_ = LocalizationStatus::GOOD;
-        } else if (match_fail_count_ >= 100 && match_fail_count_ < 300) {
-            localization_result_.lidar_loc_valid_ = false;
-            localization_result_.status_ = LocalizationStatus::FOLLOWING_DR;
-        } else {
-            match_fail_count_ = 300;
-            localization_result_.lidar_loc_valid_ = false;
-            localization_result_.status_ = LocalizationStatus::FAIL;
-        }
-
+        localization_result_.lidar_loc_valid_ = true;
+        localization_result_.status_ = LocalizationStatus::GOOD;
+        localization_result_.is_parking_ = false;
+        localization_result_.lidar_loc_smooth_flag_ = smooth;
+        localization_result_.lidar_loc_odom_reliable_ = lo_reliable_;
         localization_result_.lidar_loc_odom_delta_ = delta_rel_abs_pose;
         localization_result_.lidar_loc_odom_error_normal_ = lidar_loc_odom_valid;
         localization_result_.pose_ = current_pose_esti;
     }
 
-    UpdateState(input);
+    UpdateState();
 
     /// 8. 更新动态图层
     /// 条件：1. 定位成功 2. 与上次更新间隔一定距离 3. RTK与激光定位横纵向误差都小于0.3，或者匹配分值大于1.0
@@ -823,6 +806,7 @@ void LidarLoc::Align(const CloudPtr& input) {
     }
 
     /// 9. save for recover pose
+    // 仅在匹配成功后覆盖恢复位姿。
     recover_pose_out_.open(options_.recover_pose_path_);
     if (recover_pose_out_) {
         Vec3d t = current_pose_esti.translation();
@@ -833,15 +817,39 @@ void LidarLoc::Align(const CloudPtr& input) {
     }
 }
 
+void LidarLoc::HandleMatchFailure(const SE3& predicted_pose, double score) {
+    UL lock(result_mutex_);
+    current_abs_pose_ = predicted_pose;
+    current_score_ = std::isfinite(score) ? score : 0.0;
+    localization_result_ = {};
+    localization_result_.timestamp_ = current_timestamp_;
+    localization_result_.pose_ = predicted_pose;
+    localization_result_.confidence_ = current_score_;
+    localization_result_.lidar_loc_valid_ = false;
+
+    // 本帧观测立即失效，系统定位状态按连续失败次数切换。
+    ++match_fail_count_;
+    if (match_fail_count_ < 100) {
+        localization_result_.status_ = LocalizationStatus::GOOD;
+    } else if (match_fail_count_ < 300) {
+        localization_result_.status_ = LocalizationStatus::FOLLOWING_DR;
+    } else {
+        match_fail_count_ = 300;
+        localization_result_.status_ = LocalizationStatus::FAIL;
+    }
+}
+
+// 检查 LO 与地图定位结果的一致性
 bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_posi) {
+    if (!last_lo_pose_set_ || !current_lo_pose_set_) {
+        return true;
+    }
     delta_posi = ((last_lo_pose_.inverse() * current_lo_pose_).translation() -
                   (last_abs_pose_.inverse() * current_pose_esti).translation())
                      .head(2)
                      .norm();
 
-    bool valid = true;
-
-    if (delta_posi > options_.lidar_loc_odom_th_ && last_lo_pose_set_) {
+    if (delta_posi > options_.lidar_loc_odom_th_) {
         LOG(INFO) << "delta_rel_abs_pose is: " << delta_posi;
         LOG(INFO) << "LO相对pose: " << last_lo_pose_.translation().transpose() << " "
                   << current_lo_pose_.translation().transpose() << " "
@@ -849,18 +857,13 @@ bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_p
         LOG(INFO) << "Lidar Loc计算相对pose: " << last_abs_pose_.translation().transpose() << " "
                   << current_pose_esti.translation().transpose() << " "
                   << (last_abs_pose_.inverse() * current_pose_esti).translation().transpose();
+        UL lock(lo_pose_mutex_);
         lo_reliable_ = false;
         lo_reliable_cnt_ = 10;
-        valid = false;
+        return false;
     }
 
-    last_abs_pose_ = current_pose_esti;
-    last_lo_pose_ = current_lo_pose_;
-    last_lo_pose_set_ = true;
-    last_dr_pose_ = current_dr_pose_;
-    last_dr_pose_set_ = true;
-
-    return valid;
+    return true;
 }
 
 bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res) {
@@ -883,14 +886,22 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
     trans = ndt->getFinalTransformation();
     confidence = ndt->getTransformationProbability();
 
-    if (!trans.allFinite()) {
-        LOG(WARNING) << "Non-finite localization transform";
+    if (!ndt->hasConverged() || !trans.allFinite() || !std::isfinite(confidence)) {
+        LOG(WARNING) << "Invalid NDT result, converged: " << ndt->hasConverged() << ", score: " << confidence;
         return false;
     }
 
-    if (!loc_inited_ && (!std::isfinite(confidence) || confidence <= options_.min_init_confidence_)) {
-        LOG(INFO) << "Localization initialization score " << confidence
-                  << " did not exceed " << options_.min_init_confidence_;
+    const bool tracking = loc_inited_;
+    const double min_score = tracking ? options_.min_tracking_confidence_ : options_.min_init_confidence_;
+    if (tracking) {
+        // 记录 ICP 和平滑前的原始修正量，仅用于评估跟踪阈值。
+        const float distance = (trans.topRightCorner<3, 1>() - guess_pose.topRightCorner<3, 1>()).norm();
+        const Eigen::AngleAxisf rotation(guess_pose.topLeftCorner<3, 3>().transpose() * trans.topLeftCorner<3, 3>());
+        LOG(INFO) << "NDT correction: " << distance << " m, " << rotation.angle() * constant::kRAD2DEG
+                  << " deg, score: " << confidence;
+    }
+    if (confidence <= min_score) {
+        LOG(INFO) << "Rejected NDT match, score " << confidence << " did not exceed " << min_score;
         return false;
     }
 
@@ -945,7 +956,15 @@ bool LidarLoc::CheckStatic(double timestamp) {
     }
 }
 
-void LidarLoc::UpdateState(const CloudPtr& input) { last_timestamp_ = current_timestamp_; }
+void LidarLoc::UpdateState() {
+    match_fail_count_ = 0;
+    last_abs_pose_ = current_abs_pose_;
+    last_abs_pose_set_ = true;
+    last_lo_pose_ = current_lo_pose_;
+    last_lo_pose_set_ = current_lo_pose_set_;
+    last_dr_pose_ = current_dr_pose_;
+    last_dr_pose_set_ = current_dr_pose_set_;
+}
 
 void LidarLoc::SetInitRltState() {
     UL lock(result_mutex_);
@@ -960,6 +979,7 @@ bool LidarLoc::LocInited() {
     return loc_inited_;
 }
 
+// 通过 LO 队列插值得到当前雷达帧对应的局部位姿
 bool LidarLoc::AssignLOPose(double timestamp) {
     UL lock(lo_pose_mutex_);
     SE3 interp_pose;
@@ -972,8 +992,9 @@ bool LidarLoc::AssignLOPose(double timestamp) {
 
     bool pose_interp_success = math::PoseInterp<NavState>(
         timestamp, lo_pose_queue_, [](const NavState& dr) { return dr.timestamp_; },
-        [](const NavState& dr) { return dr.GetPose(); }, interp_pose, best_match, 5.0);
+        [](const NavState& dr) { return dr.GetPose(); }, interp_pose, best_match);
 
+    parking_ = pose_interp_success && best_match.is_parking_;
     if (pose_interp_success) {
         current_lo_pose_ = interp_pose;
         current_lo_pose_set_ = true;
@@ -992,6 +1013,7 @@ bool LidarLoc::AssignLOPose(double timestamp) {
     }
 }
 
+// 通过 DR 队列插值得到当前雷达帧对应的局部位姿
 bool LidarLoc::AssignDRPose(double timestamp) {
     UL lock(dr_pose_mutex_);
     SE3 interp_pose;
@@ -1001,7 +1023,6 @@ bool LidarLoc::AssignDRPose(double timestamp) {
         [](const NavState& dr) { return dr.GetPose(); }, interp_pose, best_match, 5.0);
 
     if (pose_interp_success) {
-        parking_ = best_match.is_parking_;
         current_dr_pose_ = interp_pose;
         current_dr_pose_set_ = true;
 
@@ -1011,7 +1032,6 @@ bool LidarLoc::AssignDRPose(double timestamp) {
 
         return true;
     } else {
-        parking_ = false;
         current_dr_pose_set_ = false;
         return false;
     }

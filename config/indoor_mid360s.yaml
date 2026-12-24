@@ -180,6 +180,7 @@ lidar_loc:
   lidar_loc_odom_th: 0.5
   init_with_fp: true
   min_init_confidence: 1.8
+  min_tracking_confidence: 1.8  # 正常跟踪时 NDT 得分需高于此值
   update_dynamic_cloud: false
   update_err_h: 0.2
   update_err_v: 0.2

@@ -41,6 +41,7 @@ class LidarLoc {
         bool with_height_ = true;                      // 建图期间是否带有高度约束？
         bool force_2d_ = true;                         // 强制在2D空间
         float min_init_confidence_ = 0.1;              // 初始化时要求的最小分值
+        double min_tracking_confidence_ = 1.8;        // 正常跟踪时要求的最小 NDT 分值
         int grid_search_angle_step_ = 20;
         double grid_search_angle_range_ = 20.0;
         bool init_with_fp_ = true;                     // 是否使用功能点进行初始化
@@ -146,6 +147,8 @@ class LidarLoc {
      */
     void Align(const CloudPtr& input);
 
+    void HandleMatchFailure(const SE3& predicted_pose, double score);
+
     /**
      * 寻找当前帧对应的LO相对位姿
      * @param timestamp
@@ -167,11 +170,8 @@ class LidarLoc {
      */
     bool CheckStatic(double timestamp);
 
-    /**
-     * 更新自身状态
-     * @param input
-     */
-    void UpdateState(const CloudPtr& input);
+    // 仅在地图匹配成功后，成对保存全局位姿和同期相对位姿。
+    void UpdateState();
 
     /**
      * 更新地图
@@ -208,19 +208,18 @@ class LidarLoc {
     SE3 initial_pose_;               // 手动设置的初始位姿
     std::atomic_bool loc_inited_ = false;  // 定位是否初始化成功
 
-    double current_timestamp_ = 0;  // 本次输入的时间戳
-    double last_timestamp_ = 0;     // 上次输入的时间戳
+    double current_timestamp_ = 0;  // 本次输入的时间戳(当前帧点云结尾的时间戳)
 
     bool last_lo_pose_set_ = false;
     bool current_lo_pose_set_ = false;
-    SE3 last_lo_pose_;     // 上一次相对位置，相对位置来自LO
-    SE3 current_lo_pose_;  // 本次的LO相对位置
+    SE3 last_lo_pose_;     // 上一次相对位置，相对位置来自LO(上一次作为运动推算基准的LIO位姿)
+    SE3 current_lo_pose_;  // 当前时刻的LIO相对位姿
 
     bool last_dr_pose_set_ = false;
     bool current_dr_pose_set_ = false;
-    SE3 last_dr_pose_;     // 上一次相对位置，相对位置来自DR
-    SE3 current_dr_pose_;  // 本次的DR相对位置
-    bool parking_ = false;
+    SE3 last_dr_pose_;     // 上一次相对位置，相对位置来自DR(上一次保存的DR预测位姿)
+    SE3 current_dr_pose_;  // 当前时刻的DR预测位姿
+    bool parking_ = false; // 车辆是否静止
 
     double try_other_guess_trans_th_ = 0.3;               // 在初始估计相差多少时，尝试其他的解
     double try_other_guess_rot_th_ = 0.5 * M_PI / 180.0;  // 在初始估计相差多少时，尝试其他的解
@@ -234,21 +233,21 @@ class LidarLoc {
 
     std::deque<TimedPose> lidar_loc_pose_queue_;  // lidar odom pose 轨迹
 
-    bool lo_reliable_ = true;
+    std::atomic_bool lo_reliable_ = true;
     int lo_reliable_cnt_ = 0;
 
-    SE3 last_abs_pose_;            // 上一次绝对定位，绝对定位来自于地图匹配得到的位姿
+    SE3 last_abs_pose_;            // 上一次绝对定位，绝对定位来自于地图匹配得到的位姿(作为运动推算基准的全局定位)
     TimedPose last_dyn_upd_pose_;  // 上次更新动态图层时使用的位姿
     SE3 current_abs_pose_;         // 本次的绝对定位
     bool last_abs_pose_set_ = false;
     double current_score_ = 1e5;  /// 设一个大分值，若定位一开始就匹配失败，则可以直接用GPS重置
-    int match_fail_count_ = 0;
-    int static_count_ = 0;
+    int match_fail_count_ = 0;    // 连续跟踪匹配失败次数，跳过匹配时保持不变
+    int static_count_ = 0;          // 静止计数
 
     int rtk_reset_cnt_ = 0;  // RTK重置计数
 
     std::mutex result_mutex_;
-    LocalizationResult localization_result_;  // 输出结果
+    LocalizationResult localization_result_;  // 输出结果 提供给定位后端的匹配结果
 
     // 相对运动观测队列
     std::mutex lo_pose_mutex_;

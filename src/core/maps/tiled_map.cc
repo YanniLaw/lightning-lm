@@ -336,6 +336,7 @@ bool TiledMap::HasStaticTileNear(const SE3& pose) const {
     return false;
 }
 
+// 根据输入位姿，加载附近的地图块，并卸载过远的地图块
 bool TiledMap::LoadOnPose(const SE3& pose) {
     Vec2d p = pose.translation().head<2>();
     auto this_grid = Pos2Grid(p);
@@ -529,6 +530,7 @@ void TiledMap::ResetDynamicCloud() {
     return;
 }
 
+// 更新动态图层点云，可选移除旧点云
 void TiledMap::UpdateDynamicCloud(CloudPtr cloud_world, bool remove_old) {
     std::set<Vec2i, math::less_vec<2>> updated_grids;  // 被更新的chunks
     UL lock(dynamic_data_mutex_);
@@ -552,7 +554,7 @@ void TiledMap::UpdateDynamicCloud(CloudPtr cloud_world, bool remove_old) {
             }
 
             if (!remove_old && iter->second->cloud_->size() >= options_.max_pts_in_dyn_chunk_) {
-                /// 若不移除旧区域点，则满了之后也不需要加
+                /// 若不移除旧点云，则满了之后不再增加动态点
                 continue;
             }
 
@@ -560,6 +562,7 @@ void TiledMap::UpdateDynamicCloud(CloudPtr cloud_world, bool remove_old) {
             updated_grids.emplace(grid);
         } else {
             int id = 0;
+            // 当前机制只会补充已有地图覆盖的区域
             if (iter_static != static_chunks_.end()) {
                 if (options_.policy_ == DynamicCloudPolicy::SHORT) {
                     // 要求该点至少不在unload范围内
@@ -594,6 +597,7 @@ void TiledMap::UpdateDynamicCloud(CloudPtr cloud_world, bool remove_old) {
         size_t full_size = dynamic_chunks_[g]->cloud_->size();
         if (remove_old && full_size > options_.max_pts_in_dyn_chunk_) {
             // 先随机截取掉一部分点云，非全部清空
+            // 删除点云前面 70% 的点，保留后面约 30% 的点，这样可以限制动态图层的内存占用，并逐步淘汰旧数据
             dynamic_chunks_[g]->cloud_->points.erase(
                 dynamic_chunks_[g]->cloud_->points.begin(),
                 dynamic_chunks_[g]->cloud_->points.begin() + size_t(0.7 * full_size));

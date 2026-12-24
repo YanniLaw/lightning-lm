@@ -743,6 +743,7 @@ void PGOImpl::PGOFrameToResult(const PGOFramePtr& frame, LocalizationResult& res
     // 复制PGOFrame中的信息到Result中
     result.timestamp_ = frame->timestamp_;
     result.pose_ = frame->opti_pose_;
+    result.status_ = LocalizationStatus::GOOD;
 
     result.lidar_loc_valid_ = frame->lidar_loc_valid_;
     result.lidar_loc_inlier_ = frame->lidar_loc_inlier_;

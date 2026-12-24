@@ -129,6 +129,7 @@ class Localization {
 
     /// TODO async 处理
     sys::AsyncMessageProcess<CloudPtr> lidar_loc_proc_cloud_;  // lidar loc 处理点云
+    bool last_scan_parked_ = false;
 
     /// 结果数据 =====================================================================================================
     std::atomic<InitializationState> initialization_state_{InitializationState::kWaitingForPose};

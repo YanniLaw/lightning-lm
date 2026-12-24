@@ -29,11 +29,12 @@ void PGO::PubResult() {
     // 在有需要时，高频外推然后向外发送数据
     if (high_freq_output_func_ && impl_->result_.valid_) {
         // 检查激光定位分值情况
-        if (last_lidar_loc_time_ > 0 && impl_->result_.timestamp_ > last_lidar_loc_time_) {
+        if (impl_->result_.lidar_loc_valid_ && last_lidar_loc_time_ > 0 &&
+            impl_->result_.timestamp_ > last_lidar_loc_time_) {
             if (impl_->result_.confidence_ < lidar_loc_score_thd_) {
                 localization_unusual_count_++;
-                LOG(INFO) << "当前lidar_loc分值较低: " << impl_->result_.confidence_
-                          << " , 当前次数: " << localization_unusual_count_;
+                LOG(INFO) << "lidar loc low confidence: " << impl_->result_.confidence_
+                          << " , count: " << localization_unusual_count_;
             } else {
                 localization_unusual_count_ = 0;
             }
@@ -148,7 +149,7 @@ bool PGO::ProcessDR(const NavState& dr_result) {
         const double last_stamp = impl_->dr_pose_queue_.back().timestamp_;
         delta_timestamp = dr_result.timestamp_ - last_stamp;
         if (dr_result.timestamp_ < last_stamp) {
-            LOG(WARNING) << "当前DR定位的结果的时间戳应当比上一个时间戳数值大，实际相减得"
+            LOG(WARNING) << "当前DR定位的结果的时间戳应当比上一个时间戳数值大, 实际相减得"
                          << dr_result.timestamp_ - last_stamp;
             return false;
         }
@@ -209,6 +210,11 @@ bool PGO::ProcessLidarOdom(const NavState& lio_result) {
         }
     }
 
+    // 恢复运动时可能还没有新关键帧，先恢复高频递推。
+    if (!lio_result.is_parking_) {
+        is_parking_ = false;
+    }
+
     /// 如果LO的时间比DR更新，则发布LO的递推结果
     if (!impl_->dr_pose_queue_.empty() && lio_result.timestamp_ >= impl_->dr_pose_queue_.back().timestamp_ &&
         !is_parking_) {
@@ -223,6 +229,18 @@ bool PGO::ProcessLidarOdom(const NavState& lio_result) {
 
 bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
     UL lock(impl_->data_mutex_);
+    if (!loc_result.lidar_loc_valid_) {
+        // 保留融合位姿和对应时间，后续 DR 从这里继续外推。
+        is_parking_ = false;
+        auto& result = impl_->result_;
+        result.status_ = loc_result.status_;
+        result.lidar_loc_valid_ = false;
+        result.lidar_loc_inlier_ = false;
+        result.lidar_loc_smooth_flag_ = false;
+        result.confidence_ = loc_result.confidence_;
+        return false;
+    }
+
     is_parking_ = loc_result.is_parking_;
     if (is_parking_ && high_freq_output_func_) {
         parking_result_ = loc_result;
@@ -233,10 +251,6 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
     // 如果相对位姿(DR和LidarOdom有一个即可)还没来，也退出
     if (RelativePoseQueueEmpty()) {
         LOG(WARNING) << "PGO received LidarLoc, but is waiting for LO or DR ... ";
-        return false;
-    }
-
-    if (!loc_result.lidar_loc_valid_) {
         return false;
     }
 
