@@ -274,37 +274,17 @@ void Localization::ProcessIMU(const IMUPtr& imu) {
     }
 }
 
-// void Localization::ProcessOdomMsg(const nav_msgs::msg::Odometry::SharedPtr odom_msg) {
-//     UL lock(global_mutex_);
-//
-//     if (lidar_loc_ == nullptr || lio_ == nullptr || pgo_ == nullptr) {
-//         return;
-//     }
-//     double this_odom_time = ToSec(odom_msg->header.stamp);
-//     if (last_odom_time_ > 0 && this_odom_time < last_odom_time_) {
-//         LOG(WARNING) << "Odom Time Abnormal:" << this_odom_time << ", last: " << last_odom_time_;
-//     }
-//     last_odom_time_ = this_odom_time;
-//
-//     lio_->ProcessOdometry(odom_msg);
-//
-//     if (!lio_->GetbOdomHF()) {
-//         return;
-//     }
-//
-//     auto dr_state = lio_->GetStateHF(mapping::FasterLioMapping::kHFStateOdomFiltered);
-//
-//     constexpr auto kThVbrbStill = 0.03;  // 0.08;
-//     constexpr auto kThOmegaStill = 0.03;
-//     if (dr_state.Getvwi().norm() < kThVbrbStill && dr_state.Getwii().norm() < kThOmegaStill) {
-//         dr_state.is_parking_ = true;
-//         dr_state.Setvwi(Vec3d::Zero());
-//         dr_state.Setwii(Vec3d::Zero());
-//     }
-//
-//     lidar_loc_->ProcessDR(dr_state);
-//     pgo_->ProcessDR(dr_state);
-// }
+void Localization::ProcessWheelOdometry(const OdomPtr& odom) {
+    UL lock(global_mutex_);
+    if (!lio_) {
+        return;
+    }
+
+    const auto status = lio_->AddWheelOdometry(odom);
+    if (status != LIOInputStatus::kAccepted) {
+        LOG_EVERY_N(WARNING, 100) << "reject wheel odometry in localization: " << static_cast<int>(status);
+    }
+}
 
 void Localization::Finish() {
     StopTracking();
@@ -329,7 +309,6 @@ void Localization::StopTracking() {
     lidar_loc_proc_cloud_.CleanSkipCnt();
     loc_result_ = {};
     last_imu_time_ = 0;
-    last_odom_time_ = 0;
     last_cloud_time_ = 0;
     last_scan_parked_ = false;
     initialization_state_ = InitializationState::kWaitingForPose;

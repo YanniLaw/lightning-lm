@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "common/imu.h"
+#include "common/odom.h"
 #include "common/sensor_data.h"
 #include "core/lio/lio.h"
 #include "core/lio/lio_result.h"
@@ -64,7 +65,8 @@ class Localization {
     /// Process an internal IMU sample.
     void ProcessIMU(const IMUPtr& imu);
 
-    // void ProcessOdomMsg(const nav_msgs::msg::Odometry::SharedPtr odom_msg) override;
+    /// Process a wheel-center velocity sample expressed in IMU axes.
+    void ProcessWheelOdometry(const OdomPtr& odom);
 
     bool IsWaitingForInitialPose() const {
         return lio_ && initialization_state_ == InitializationState::kWaitingForPose;
@@ -73,8 +75,6 @@ class Localization {
     /// 首次设值复用 LIO。重设前调用方需先停止传感器输入。
     bool SetInitialPose(const SE3& pose, std::string* error);
     void SetExternalPose(const Eigen::Quaterniond& q, const Eigen::Vector3d& t);
-
-    /// TODO: 处理odom消息
 
     /// 结束，保存临时地图
     void Finish();
@@ -145,7 +145,6 @@ class Localization {
 
     /// 输入检查
     double last_imu_time_ = 0;
-    double last_odom_time_ = 0;
     double last_cloud_time_ = 0;
 };
 }  // namespace loc

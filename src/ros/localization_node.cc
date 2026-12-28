@@ -24,21 +24,23 @@ LocalizationNode::~LocalizationNode() { Stop(); }
 bool LocalizationNode::Init() {
     YAML::Node yaml;
     PosePublisher::Options pose_options;
-    std::optional<SE3> imu_from_wheel;
+    std::string wheel_topic;
     try {
         yaml = YAML::LoadFile(config_path_);
         if (!preprocess_.Init(yaml)) return false;
         const auto system = yaml["system"];
         default_map_path_ = system["map_path"].as<std::string>("");
         if (!ParsePoseOptions(yaml, &pose_options)) return false;
-        if (pose_options.published_frame != "imu_frame") {
-            WheelOdometryOptions wheel_options;
-            std::string error;
-            if (!ParseWheelOdometryOptions(yaml, wheel_options, error)) {
-                LOG(ERROR) << error;
-                return false;
-            }
-            imu_from_wheel = preprocess_.GetImuFromLidar() * wheel_options.lidar_from_wheel;
+        std::string error;
+        if (!ParseWheelOdometryOptions(yaml, wheel_options_, error)) {
+            LOG(ERROR) << error;
+            return false;
+        }
+        if (wheel_options_.fusion_enabled) {
+            wheel_topic = yaml["common"]["wheel_odom_topic"].as<std::string>();
+        }
+        if (wheel_options_.fusion_enabled || pose_options.published_frame != "imu_frame") {
+            imu_from_wheel_ = preprocess_.GetImuFromLidar() * wheel_options_.lidar_from_wheel;
         }
     } catch (const std::exception& exception) {
         LOG(ERROR) << "failed to read config: " << exception.what();
@@ -72,7 +74,7 @@ bool LocalizationNode::Init() {
     }
 
     if (pose_options.publish_tf) {
-        pose_publisher_ = std::make_unique<PosePublisher>(shared_from_this(), pose_options, imu_from_wheel);
+        pose_publisher_ = std::make_unique<PosePublisher>(shared_from_this(), pose_options, imu_from_wheel_);
     }
 
     const auto imu_topic = yaml["common"]["imu_topic"].as<std::string>();
@@ -107,6 +109,19 @@ bool LocalizationNode::Init() {
             HandleLivox(std::move(message));
         },
         subscription_options);
+
+    if (wheel_options_.fusion_enabled) {
+        wheel_odometry_callback_group_ =
+            create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        subscription_options.callback_group = wheel_odometry_callback_group_;
+        wheel_odometry_subscription_ = create_subscription<nav_msgs::msg::Odometry>(
+            wheel_topic, rclcpp::SensorDataQoS(),
+            [this](nav_msgs::msg::Odometry::ConstSharedPtr message) {
+                HandleWheelOdometry(std::move(message));
+            },
+            subscription_options);
+        LOG(INFO) << "wheel odometry input enabled on " << wheel_topic;
+    }
 
     control_callback_group_ =
         create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -197,10 +212,13 @@ bool LocalizationNode::LoadMap(const std::string& map_path, std::string& message
 }
 
 std::unique_ptr<sys::SensorDispatcher> LocalizationNode::CreateDispatcher(loc::Localization& localization) {
+    sys::SensorDispatcher::Options options;
+    options.wheel_fusion_enabled = wheel_options_.fusion_enabled;
     auto dispatcher = std::make_unique<sys::SensorDispatcher>(
-        sys::SensorDispatcher::Options{},
+        options,
         [core = &localization](const IMUPtr& imu) { core->ProcessIMU(imu); },
-        [core = &localization](const CloudPtr& scan) { core->ProcessLidar(scan); });
+        [core = &localization](const CloudPtr& scan) { core->ProcessLidar(scan); },
+        [core = &localization](const OdomPtr& odom) { core->ProcessWheelOdometry(odom); });
     dispatcher->Start();
     return dispatcher;
 }
@@ -333,6 +351,18 @@ void LocalizationNode::HandleImu(sensor_msgs::msg::Imu::ConstSharedPtr message) 
     }
 }
 
+void LocalizationNode::HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message) {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    if (!sensor_dispatcher_) {
+        return;
+    }
+
+    OdomPtr odom;
+    if (ToOdom(*message, imu_from_wheel_, wheel_options_.wheel_time_offset, odom)) {
+        sensor_dispatcher_->AddWheelOdometry(std::move(odom));
+    }
+}
+
 void LocalizationNode::HandlePointCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr message) {
     const auto generation = GetDispatcherGeneration();
     CloudPtr scan;
@@ -385,6 +415,12 @@ void LocalizationNode::StopDispatcher(sys::SensorDispatcher::StopMode mode) {
               << " time_rejected=" << stats.rejected_time << " queue_full=" << stats.rejected_queue_full
               << " dropped_scans=" << stats.dropped_scans
               << " max_scan_queue_wait_s=" << stats.max_scan_queue_wait_seconds;
+    if (wheel_options_.fusion_enabled) {
+        LOG(INFO) << "wheel input stats: accepted=" << stats.accepted_wheel
+                  << " processed=" << stats.processed_wheel << " dropped=" << stats.dropped_wheel
+                  << " cancelled=" << stats.cancelled_wheel << " invalid=" << stats.invalid_wheel
+                  << " time_rejected=" << stats.time_rejected_wheel;
+    }
 }
 
 void LocalizationNode::Stop() {
@@ -394,6 +430,7 @@ void LocalizationNode::Stop() {
     imu_subscription_.reset();
     cloud_subscription_.reset();
     livox_subscription_.reset();
+    wheel_odometry_subscription_.reset();
 
     StopDispatcher(sys::SensorDispatcher::StopMode::kDrain);
     if (localization_) {

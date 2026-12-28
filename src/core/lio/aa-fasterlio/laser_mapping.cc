@@ -651,7 +651,7 @@ void LaserMapping::RebuildImuPrediction() {
 }
 
 bool LaserMapping::IsWheelOdomEnabled() const {
-  return options_.is_in_slam_mode_ && wheel_options_.fusion_enabled;
+  return wheel_options_.fusion_enabled;
 }
 
 void LaserMapping::SyncStateAndPrediction(double scan_end_time) {
