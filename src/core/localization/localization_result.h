@@ -44,8 +44,8 @@ struct LocalizationResult {
     double lidar_odom_error_vert_ = 0;  // lidarOdom(通过滑窗首帧转换到map系下)相对于PGO定位的误差（纵向）
     double lidar_odom_error_hori_ = 0;  // lidarOdom(通过滑窗首帧转换到map系下)相对于PGO定位的误差（横向）
 
-    bool rel_pose_set_ = false;      // 相对定位是否被设置（通常是lidarOdom）
-    SE3 rel_pose_;                   // 相对定位的位置和姿态
+    bool rel_pose_set_ = false;      // 高频输出时，局部轨迹是否覆盖 timestamp_
+    SE3 rel_pose_;                   // 对应时刻的局部 IMU 位姿 T_LI
     Vec3d vel_b_ = Vec3d::Zero();    // 相对定位的速度
     double lidar_odom_delta_t_ = 0;  // 相对于上一帧lidarOdom消息的时延
     double dr_delta_t_ = 0;          // 相对于上一帧DR消息的时延

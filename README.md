@@ -163,12 +163,12 @@ and localization share this frame. Point clouds travel as `CloudPtr`, with scan 
 microseconds; point offsets and algorithm time calculations remain in seconds. Wheel samples travel as `OdomPtr`,
 with `wheel_time_offset` applied once at the ROS boundary.
 
-The TF rules follow Cartographer for the three supported `system.published_frame` targets:
-`imu_frame` (default), `center_of_rotation_link` and external `odom`.
+Mapping and localization share the same TF rules. Both MID360S YAML files select external `odom`.
+If `system.published_frame` is omitted, it defaults to `imu_frame`.
 `provide_odom_frame` only controls whether `odom_frame` is inserted between `map` and `published_frame`.
 It does not select a sensor or control Odometry messages.
 
-| provide_odom_frame | published_frame | Published TF |
+| provide_odom_frame | published_frame | Resulting TF tree (wheel center = `center_of_rotation_link`) |
 | --- | --- | --- |
 | true | imu_frame | map → odom_frame → imu_frame |
 | true | center_of_rotation_link | map → odom_frame → wheel center → imu_frame |
@@ -177,59 +177,62 @@ It does not select a sensor or control Odometry messages.
 | false | center_of_rotation_link | map → wheel center → imu_frame |
 | false | odom | map → odom → wheel center → imu_frame |
 
-For a robot whose chassis already publishes `odom` → `center_of_rotation_link`, use:
+The MID360S configuration expects the chassis to publish `odom → center_of_rotation_link`.
 
 ```yaml
 system:
-  provide_odom_frame: true
-  odom_frame: local
+  provide_odom_frame: false
+  odom_frame: odom
   published_frame: odom
   pub_tf: true
-  with_wheel_odometry_fusion: true  # May be false without changing TF output.
 ```
 
-SLAM publishes `map` → `local` and `local` → `odom`; the chassis keeps its `odom` → wheel-center TF.
-With `provide_odom_frame: false`, SLAM publishes `map` → `odom` directly and ignores `odom_frame`.
-The publisher reads the actual chassis TF, interpolating wheel-center poses at scan end independently of `/odom`
-messages and the fusion time offset. Only wheel fusion subscribes to `/odom`; TF samples do not enter the wheel queue.
-Both modes retain the existing wheel center → base_link → sensors chain.
+Lightning publishes `map → odom` and the static mount `center_of_rotation_link → imu_frame`.
+To insert a local frame, set `provide_odom_frame: true` and `odom_frame: local` together.
+This produces `map → local → odom` upstream of the same chassis TF. With insertion disabled,
+the publisher ignores `odom_frame`. The existing wheel center → base_link → sensors chain stays intact.
 
-Without external odom TF, select `published_frame: center_of_rotation_link` to let LIO publish the wheel-center pose,
-or `imu_frame` to publish the tracked IMU. When LIO owns the wheel-center TF, disable the chassis TF for that child.
-Changing only the parent name cannot prevent two parents for the same body. Frame selection is explicit.
+For external `odom`, Lightning interpolates the chassis TF at the scan timestamp in mapping or the
+high-frequency PGO timestamp in localization. The entire dynamic chain waits for a matching chassis TF.
+An `/odom` message alone is insufficient. Only mapping with wheel fusion enabled subscribes to `/odom`.
+Neither `with_wheel_odometry_fusion` nor `wheel_time_offset` changes the TF rules.
+
+Without chassis TF, select `published_frame: imu_frame` and `provide_odom_frame: false` to retain
+the previous direct localization output. Select `center_of_rotation_link` if Lightning should publish
+the wheel-center pose. Give each child frame a single publisher, including the static IMU mount.
 
 The wheel-to-IMU static mount comes from the YAML extrinsics, including with fusion disabled.
 The default IMU target needs no wheel calibration when fusion is off. No TF lookup is used to find installation calibration.
 `odom_frame` must differ from `map`, `published_frame` and both body frames to avoid cycles.
 
-`/lio/odometry` remains an independent extension: every output scan publishes it regardless of TF, RViz or wheel fusion.
+Only mapping publishes `/lio/odometry`, once per output scan regardless of TF, RViz or wheel fusion.
 With `provide_odom_frame: true`, the pose is local in `odom_frame` and backend loop corrections do not alter it.
 With `provide_odom_frame: false`, the pose is corrected into `map` and can change with loop corrections;
 `odom_frame` does not participate in this mode.
 The child describes the actual body: `imu_frame` for the IMU target, otherwise `center_of_rotation_link`.
 An external odom world is never used as the moving body. Both velocities use the body's axes, and wheel-center linear
 velocity includes lever-arm compensation. Covariances remain unspecified (zero-filled).
-`pub_tf: false` disables all mapping TF while keeping this Odometry topic.
+`pub_tf: false` disables Lightning's dynamic and static TF in either mode while keeping mapping odometry.
 Keep `/lio/odometry` separate from the encoder input `/odom`; ROS remapping can rename the output.
 
-`slam_offline.launch.py bag:=<bag-directory>` filters recorded dynamic and static TF using the same YAML as SLAM.
-The filter removes old map → odom / map → local_map and any recorded transform whose child is now owned by SLAM.
+With `bag:=<bag-directory>`, both `slam_offline.launch.py` and `loc_offline.launch.py`
+filter recorded dynamic and static TF using the selected YAML.
+The filter removes old map → odom / map → local_map and any recorded transform whose child is now owned by Lightning.
 It preserves `/odom` measurements and the rest of the robot TF, accumulating all static batches for late subscribers.
-Without `bag:=`, start the TF filter separately if manual playback needs it. Use the same YAML as SLAM and run the filter
-and the player in separate terminals.
+Omitting `bag:=` disables the player and the filter. For manual playback, use an already filtered bag or
+run the filter with the node's YAML and the player in separate terminals.
 
 ```bash
-ros2 run lightning filter_bag_tf.py --ros-args -p config_path:=<slam-yaml>
+ros2 run lightning filter_bag_tf.py --ros-args -p config_path:=<config-yaml>
 ros2 bag play <bag-directory> --clock --remap /tf:=/lightning/bag_tf /tf_static:=/lightning/bag_tf_static
 ```
 
 Playing raw TF bypasses this filtering. Start at the beginning to receive the bag's static transforms;
 `--start-offset` can skip them. On a live robot, disable competing chassis TF at its source.
 
-`system.pub_tf` works independently of `system.with_rviz`. The same backend correction is applied to TF,
+`system.pub_tf` works independently of `system.with_rviz`. In mapping the same backend correction is applied to TF,
 registered clouds, iVox/local maps and the frontend IMU path. Algorithm data stays in the LIO local world;
-the backend rebuilds historical maps from optimized keyframes. Localization TF behavior is unchanged.
-See the [TF rules design](docs/superpowers/specs/2026-10-27-cartographer-tf-rules-design.md) for transform directions.
+the backend rebuilds historical maps from optimized keyframes.
 
 The three fixed variances are `default_velocity_variance` (forward, default `0.01`), `nhc_lateral_variance` (default `0.01`)
 and `nhc_vertical_variance` (default `0.04`), all in `(m/s)^2`. Smaller values give stronger constraints. The existing
@@ -309,7 +312,11 @@ Original dataset addresses:
 3. Direct bag-file localization
     - `ros2 run lightning run_loc_offline --config ./config/default_nclt.yaml --input_bag [bag_file] --map_path ./data/new_map`.
 4. Receiving localization results
-    - Valid localization results publish `map → imu_frame` when `system.pub_tf` is enabled.
+    - With `system.pub_tf` enabled, dynamic TF starts after the first valid global result.
+      The output follows high-frequency PGO results and, for external `odom`, chassis TF availability.
+      The MID360S tree is `map → odom → center_of_rotation_link → imu_frame`.
+      During `FOLLOWING_DR` or `FAIL`, valid dead reckoning can keep TF moving even when map matching fails.
+      Check localization status separately when deciding whether to trust global alignment.
 
 ### Debugging on Your Own Device
 

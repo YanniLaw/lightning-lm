@@ -32,8 +32,8 @@ struct PGOFrame {
     FrameId frame_id_ = 0;
 
     // 优化后的位姿
-    SE3 opti_pose_;       // 最新的优化位姿
-    SE3 last_opti_pose_;  // 上一轮优化位姿，用于判断是否收敛
+    SE3 opti_pose_;       // 最新的优化位姿(当前优化变量的位姿估计)
+    SE3 last_opti_pose_;  // 上一轮优化位姿，用于判断是否收敛(会随着每轮优化而改变)
     int opti_times_ = 0;  // 当前帧被优化的次数
 
     // GNSS/RTK观测【插值量】 | 提供绝对约束
@@ -50,7 +50,7 @@ struct PGOFrame {
     bool lidar_loc_set_ = false;                         // lidarLoc是否已经设置（PGO由lodarLoc触发，正常是有效的）
     bool lidar_loc_valid_ = false;                       // lidarLoc是否有效（只要设置了就有效）
     bool lidar_loc_inlier_ = true;                       // lidarLoc在PGO看来是否为inlier
-    SE3 lidar_loc_pose_;                                 // lidarLoc定位观测
+    SE3 lidar_loc_pose_;                                 // lidarLoc定位观测 (原始地图定位观测，不会随优化而改变)
     double lidar_loc_delta_t_ = 0;                       // 插值时，bestmatch相对于上一帧lidarLoc消息的时延
     double confidence_ = 0;                              // lidarLoc给出的原始置信度
     Vec6d lidar_loc_normalized_weight_ = Vec6d::Ones();  // 归一化权重，表征退化情况，位于(0, 1]区间，平移在前旋转在后

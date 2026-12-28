@@ -70,6 +70,8 @@ class PGO {
     bool imu_interruption_tag_ = false;      // imu断流标志位
 
    private:
+    void EmitHighFrequencyResult(LocalizationResult result);
+
     inline bool RelativePoseQueueEmpty() {
         return (impl_->dr_pose_queue_.empty() && impl_->lidar_odom_pose_queue_.empty());
     }

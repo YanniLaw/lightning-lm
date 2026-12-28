@@ -105,7 +105,7 @@ if (LIGHTNING_WITH_ROS)
             core/lio/pointcloud_preprocess.cc
             ros/sensor_bridge.cc
             ros/ros_conversions.cc
-            ros/slam_pose_publisher.cc
+            ros/pose_publisher.cc
             ros/ros_visualization.cc
             ros/ros_localization_visualization.cc
             ros/slam_node.cc

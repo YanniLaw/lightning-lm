@@ -24,26 +24,6 @@ builtin_interfaces::msg::Time ToRosTime(double seconds) {
     return stamp;
 }
 
-geometry_msgs::msg::TransformStamped ToTransform(const loc::LocalizationResult& result,
-                                                 const std::string& frame_id,
-                                                 const std::string& child_frame_id) {
-    geometry_msgs::msg::TransformStamped message;
-    message.header.frame_id = frame_id;
-    message.header.stamp = ToRosTime(result.timestamp_);
-    message.child_frame_id = child_frame_id;
-
-    const auto& translation = result.pose_.translation();
-    const auto& quaternion = result.pose_.unit_quaternion();
-    message.transform.translation.x = translation.x();
-    message.transform.translation.y = translation.y();
-    message.transform.translation.z = translation.z();
-    message.transform.rotation.x = quaternion.x();
-    message.transform.rotation.y = quaternion.y();
-    message.transform.rotation.z = quaternion.z();
-    message.transform.rotation.w = quaternion.w();
-    return message;
-}
-
 nav_msgs::msg::OccupancyGrid ToOccupancyGrid(const GridMapData& map, const std::string& frame_id) {
     nav_msgs::msg::OccupancyGrid message;
     message.header.frame_id = frame_id;

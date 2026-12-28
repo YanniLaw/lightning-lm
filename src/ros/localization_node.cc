@@ -10,7 +10,8 @@
 
 #include "common/eigen_types.h"
 #include "core/localization/localization.h"
-#include "ros/ros_conversions.h"
+#include "io/wheel_odometry_options.h"
+#include "ros/pose_publisher.h"
 #include "ros/sensor_bridge.h"
 
 namespace lightning::ros {
@@ -22,14 +23,22 @@ LocalizationNode::~LocalizationNode() { Stop(); }
 
 bool LocalizationNode::Init() {
     YAML::Node yaml;
-    bool pub_tf = true;
+    PosePublisher::Options pose_options;
+    std::optional<SE3> imu_from_wheel;
     try {
         yaml = YAML::LoadFile(config_path_);
         if (!preprocess_.Init(yaml)) return false;
         const auto system = yaml["system"];
         default_map_path_ = system["map_path"].as<std::string>("");
-        if (const auto setting = system["pub_tf"]) {
-            pub_tf = setting.as<bool>();
+        if (!ParsePoseOptions(yaml, &pose_options)) return false;
+        if (pose_options.published_frame != "imu_frame") {
+            WheelOdometryOptions wheel_options;
+            std::string error;
+            if (!ParseWheelOdometryOptions(yaml, wheel_options, error)) {
+                LOG(ERROR) << error;
+                return false;
+            }
+            imu_from_wheel = preprocess_.GetImuFromLidar() * wheel_options.lidar_from_wheel;
         }
     } catch (const std::exception& exception) {
         LOG(ERROR) << "failed to read config: " << exception.what();
@@ -62,8 +71,8 @@ bool LocalizationNode::Init() {
             shared_from_this(), local_map_publish_hz, local_map_max_scans, path_publish_hz);
     }
 
-    if (pub_tf) {
-        tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(shared_from_this());
+    if (pose_options.publish_tf) {
+        pose_publisher_ = std::make_unique<PosePublisher>(shared_from_this(), pose_options, imu_from_wheel);
     }
 
     const auto imu_topic = yaml["common"]["imu_topic"].as<std::string>();
@@ -172,6 +181,7 @@ bool LocalizationNode::LoadMap(const std::string& map_path, std::string& message
     if (localization_) {
         StopDispatcher(sys::SensorDispatcher::StopMode::kCancel);
         localization_->Finish();
+        if (pose_publisher_) pose_publisher_->Reset();
     }
 
     localization_ = std::move(next);
@@ -243,11 +253,12 @@ void LocalizationNode::RegisterOutputCallbacks(loc::Localization& localization) 
     if (ui_) {
         localization.SetRecentPoseCallback([this](const SE3& pose) { ui_->UpdateRecentPose(pose); });
     }
-    if (tf_broadcaster_) {
+    if (pose_publisher_) {
         localization.SetResultCallback([this](const loc::LocalizationResult& result) {
-            if (result.valid_) {
-                tf_broadcaster_->sendTransform(ToTransform(result));
+            if (!result.valid_ || (pose_publisher_->RequiresLocalPose() && !result.rel_pose_set_)) {
+                return;
             }
+            pose_publisher_->PublishPose(result.timestamp_, result.pose_, result.rel_pose_);
         });
     }
 }
@@ -286,6 +297,7 @@ bool LocalizationNode::SetInitialPose(const geometry_msgs::msg::PoseStamped& pos
     const bool success = localization_->SetInitialPose(initial_pose, &message);
     if (dispatcher) {
         // 等旧匹配线程退出后再清理轨迹。重启失败也保留地图预览。
+        if (pose_publisher_) pose_publisher_->Reset();
         ResetVisualization();
         RegisterOutputCallbacks(*localization_);
         if (success) {
@@ -388,7 +400,7 @@ void LocalizationNode::Stop() {
         localization_->Finish();
         localization_.reset();
     }
-    tf_broadcaster_.reset();
+    pose_publisher_.reset();
     visualization_.reset();
     ui_.reset();
 }

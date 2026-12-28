@@ -172,17 +172,27 @@ Ubuntu 20.04 应该也可行，未测试。
 ### 定位测试
 
 1. 实时定位
-    - 将地图路径写到yaml中的 system-map_path 下，默认是new_map（和建图默认一致)
-    - 将车放在建图起点处
-    - 启动定位程序：
-      ```ros2 run lightning run_loc_online --config ./config/default_nclt.yaml```
-    - 播包或者输入传感器数据即可
+    - 运行 `ros2 launch lightning loc_online.launch.py`。机器人停稳后调用下方服务加载地图，空路径使用配置中的 `system.map_path`。
+    - 地图加载成功后 LIO 开始运行。通过 RViz 的 `2D Pose Estimate` 或 `/localization/set_initial_pose` 设置真实 IMU 在 `map` 中的位姿。服务支持完整三维姿态，包括安装倾角。首次有效全局定位前不会发出动态 TF。
+
+    ```bash
+    ros2 service call /localization/load_map lightning/srv/LoadMap "{map_path: ''}"
+    ```
 
 2. 离线定位
-    - ```ros2 run lightning run_loc_offline --config ./config/default_nclt.yaml --input_bag 数据包```
+    - 运行 `ros2 launch lightning loc_offline.launch.py bag:=/绝对路径/数据包`。播放器初始暂停，加载地图后用下方命令恢复播放。可以在暂停时设置初值，也可以等 LIO 初始化后在静止时设置。
+    - 指定 `bag` 时自动过滤录制的 `map → odom`、`map → local_map` 和当前节点负责的 TF。省略 `bag` 时播放器和过滤器都不会启动，手动播放请使用已过滤的包。从头播放可保留开头的静态 TF。
+    - 直接读包的测试入口仍为 `ros2 run lightning run_loc_offline --config ./config/default_nclt.yaml --input_bag 数据包 --map_path ./data/new_map`。
+
+    ```bash
+    ros2 service call /rosbag2_player/resume rosbag2_interfaces/srv/Resume "{}"
+    ```
 
 3. 接收定位结果
-    - 定位程序输出与IMU同频的TF话题（50-100Hz）
+    - 建图和定位共用 TF 配置。MID360S 默认使用 `published_frame: odom`、`provide_odom_frame: false`，得到 `map → odom → center_of_rotation_link → imu_frame`。底盘负责中间一段，Lightning 发布首段和轮心到 IMU 的静态外参。每个子坐标系只保留一个发布者。
+    - 若要插入局部系，同时设置 `provide_odom_frame: true` 和 `odom_frame: local`，得到 `map → local → odom`。没有底盘 TF 时可用 `published_frame: imu_frame`、`provide_odom_frame: false`，直接发布 `map → imu_frame`。
+    - 定位 TF 跟随 PGO 高频结果。外部 `odom` 模式还需等到底盘 TF 覆盖同一时刻，仅有 `/odom` 消息无法补齐这条链。进入 `FOLLOWING_DR` 或 `FAIL` 时，有效的递推位姿仍可产生 TF，判断地图匹配质量还需检查定位状态。
+    - `system.pub_tf` 独立于 RViz 和轮速融合。设为 `false` 时，节点停止发布动态和静态 TF。仅建图发布 `/lio/odometry`，关闭 TF 后仍会发布。
 
 ### 在您自己的设备上调试
 

@@ -12,59 +12,13 @@
 #include "core/maps/keyframe_map.h"
 #include "io/wheel_odometry_options.h"
 #include "lightning/srv/save_map.hpp"
+#include "ros/pose_publisher.h"
 #include "ros/ros_visualization.h"
 #include "ros/sensor_bridge.h"
-#include "ros/slam_pose_publisher.h"
 #include "utils/tic_toc.h"
 #include "utils/timer.h"
 
 namespace lightning::ros {
-namespace {
-
-bool ParsePoseOptions(const YAML::Node& yaml,
-                      SlamPosePublisher::Options* options) {
-  const auto system = yaml["system"];
-  if (system && system["pub_tf"]) {
-    options->publish_tf = system["pub_tf"].as<bool>();
-  }
-  if (system && system["provide_odom_frame"]) {
-    options->provide_odom_frame = system["provide_odom_frame"].as<bool>();
-  }
-  if (system && system["odom_frame"]) {
-    options->odom_frame = system["odom_frame"].as<std::string>();
-  }
-  if (system && system["published_frame"]) {
-    options->published_frame = system["published_frame"].as<std::string>();
-  }
-  if (options->published_frame != "imu_frame" &&
-      options->published_frame != "center_of_rotation_link" &&
-      options->published_frame != "odom") {
-    LOG(ERROR) << "published_frame must be imu_frame, "
-                  "center_of_rotation_link or odom";
-    return false;
-  }
-  if (options->provide_odom_frame &&
-      (options->odom_frame.empty() || options->odom_frame == "map" ||
-       options->odom_frame == "imu_frame" ||
-       options->odom_frame == "center_of_rotation_link" ||
-       options->odom_frame == options->published_frame)) {
-    LOG(ERROR) << "provided odom_frame must differ from map and body "
-                  "frames and published_frame";
-    return false;
-  }
-  const bool needs_wheel_frame = options->published_frame != "imu_frame";
-  if (needs_wheel_frame &&
-      (!yaml["wheel_odometry"] ||
-       !yaml["wheel_odometry"]["extrinsic_T"] ||
-       !yaml["wheel_odometry"]["extrinsic_R"])) {
-    LOG(ERROR) << "wheel_odometry.extrinsic_T/R are required for "
-               << options->published_frame << " output";
-    return false;
-  }
-  return true;
-}
-
-}  // namespace
 
 SlamNode::SlamNode(const std::string& config_path, const rclcpp::NodeOptions& options)
     : rclcpp::Node("lightning_slam", options), config_path_(config_path) {}
@@ -73,7 +27,7 @@ SlamNode::~SlamNode() { Stop(); }
 
 bool SlamNode::Init() {
     YAML::Node yaml;
-    SlamPosePublisher::Options pose_options;
+    PosePublisher::Options pose_options;
     try {
         yaml = YAML::LoadFile(config_path_);
         if (!preprocess_.Init(yaml)) return false;
@@ -135,8 +89,9 @@ bool SlamNode::Init() {
     if (pose_options.published_frame != "imu_frame") {
       imu_from_wheel = imu_from_wheel_;
     }
-    pose_publisher_ = std::make_shared<SlamPosePublisher>(
-        shared_from_this(), pose_options, imu_from_wheel);
+    pose_publisher_ = std::make_shared<PosePublisher>(
+        shared_from_this(), pose_options, imu_from_wheel,
+        create_publisher<nav_msgs::msg::Odometry>("/lio/odometry", rclcpp::QoS(10)));
     if (with_rviz) {
         const double publish_hz = yaml["system"]["rviz_local_map_publish_hz"]
                                       ? yaml["system"]["rviz_local_map_publish_hz"].as<double>()
@@ -152,7 +107,7 @@ bool SlamNode::Init() {
         system_->SetLIODataCallback([this](const LIOData& data) {
             const SE3 map_from_local = GetMapFromLocal();
             if (pose_publisher_) {
-                pose_publisher_->PublishPose(data.state, map_from_local);
+                PublishPose(data.state, map_from_local);
             }
             if (visualization_) {
                 visualization_->PublishLIOData(data, map_from_local);
@@ -167,7 +122,7 @@ bool SlamNode::Init() {
         });
     } else if (pose_publisher_) {
         system_->SetLIOPoseCallback([this](const LIOState& state) {
-            pose_publisher_->PublishPose(state, GetMapFromLocal());
+            PublishPose(state, GetMapFromLocal());
         });
     }
     if (pose_publisher_ || visualization_) {
@@ -310,6 +265,12 @@ void SlamNode::HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr messa
                          "Wheel odometry rejected: status=%d",
                          static_cast<int>(status));
   }
+}
+
+void SlamNode::PublishPose(const LIOState& state, const SE3& map_from_local) {
+    const SE3 map_from_imu = map_from_local * state.pose;
+    pose_publisher_->PublishOdometry(state, map_from_imu);
+    pose_publisher_->PublishPose(state.timestamp, map_from_imu, state.pose);
 }
 
 SE3 SlamNode::GetMapFromLocal() {

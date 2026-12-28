@@ -25,6 +25,30 @@ void PGO::SetHighFrequencyGlobalOutputHandleFunction(PGO::GlobalOutputHandleFunc
     high_freq_output_func_ = std::move(handle);
 }
 
+void PGO::EmitHighFrequencyResult(LocalizationResult result) {
+    // 全局位姿已递推到输出时刻，局部位姿也要对齐到该时刻。这里不允许外推。
+    const double timestamp = result.timestamp_;
+    const auto lookup = [&](const std::deque<NavState>& poses) {
+        if (poses.empty() || timestamp < poses.front().timestamp_ || timestamp > poses.back().timestamp_) {
+            return false;
+        }
+        if (timestamp == poses.back().timestamp_) {
+            result.rel_pose_ = poses.back().GetPose();
+            return true;
+        }
+        if (timestamp == poses.front().timestamp_) {
+            result.rel_pose_ = poses.front().GetPose();
+            return true;
+        }
+        NavState best_match;
+        return math::PoseInterp<NavState>(
+            timestamp, poses, [](const NavState& state) { return state.timestamp_; },
+            [](const NavState& state) { return state.GetPose(); }, result.rel_pose_, best_match);
+    };
+    result.rel_pose_set_ = lookup(impl_->dr_pose_queue_) || lookup(impl_->lidar_odom_pose_queue_);
+    high_freq_output_func_(result);
+}
+
 void PGO::PubResult() {
     // 在有需要时，高频外推然后向外发送数据
     if (high_freq_output_func_ && impl_->result_.valid_) {
@@ -117,7 +141,7 @@ void PGO::PubResult() {
         // RPYXYZ.z = 0;
         // result.pose_ = common::math::XYZRPYToSE3(RPYXYZ);
 
-        high_freq_output_func_(result);
+        EmitHighFrequencyResult(result);
 
         impl_->output_pose_queue_.emplace_back(result.timestamp_, result.pose_);
         while (impl_->output_pose_queue_.size() > 1000) {
@@ -170,7 +194,7 @@ bool PGO::ProcessDR(const NavState& dr_result) {
         PubResult();
     } else if (is_parking_ && high_freq_output_func_) {
         parking_result_.timestamp_ = dr_result.timestamp_;
-        high_freq_output_func_(parking_result_);
+        EmitHighFrequencyResult(parking_result_);
     }
 
     return true;
@@ -221,7 +245,7 @@ bool PGO::ProcessLidarOdom(const NavState& lio_result) {
         PubResult();
     } else if (is_parking_ && high_freq_output_func_) {
         parking_result_.timestamp_ = lio_result.timestamp_;
-        high_freq_output_func_(parking_result_);
+        EmitHighFrequencyResult(parking_result_);
     }
 
     return true;
@@ -244,7 +268,7 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
     is_parking_ = loc_result.is_parking_;
     if (is_parking_ && high_freq_output_func_) {
         parking_result_ = loc_result;
-        high_freq_output_func_(loc_result);
+        EmitHighFrequencyResult(loc_result);
         return true;
     }
 

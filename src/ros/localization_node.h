@@ -4,7 +4,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <tf2_ros/transform_broadcaster.h>
 
 #include <cstdint>
 #include <map>
@@ -27,6 +26,8 @@ class Localization;
 }  // namespace lightning::loc
 
 namespace lightning::ros {
+
+class PosePublisher;
 
 /// ROS 2 transport and lifecycle wrapper around the localization core.
 class LocalizationNode final : public rclcpp::Node {
@@ -63,7 +64,7 @@ class LocalizationNode final : public rclcpp::Node {
     std::unique_ptr<sys::SensorDispatcher> sensor_dispatcher_;
     std::shared_ptr<ui::PangolinWindow> ui_;
     std::shared_ptr<RosLocalizationVisualization> visualization_;
-    std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+    std::unique_ptr<PosePublisher> pose_publisher_;
 
     rclcpp::CallbackGroup::SharedPtr imu_callback_group_;
     rclcpp::CallbackGroup::SharedPtr lidar_callback_group_;
