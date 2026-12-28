@@ -37,7 +37,7 @@ bool LocSystem::Init(const std::string& yaml_path) {
         loc_->SetRecentPoseCallback(recent_pose_callback_);
     }
     if (scan_callback_) {
-        loc_->SetScanCallback(scan_callback_);
+        loc_->SetMatchedScanCallback(scan_callback_);
     }
     if (map_update_callback_) {
         loc_->SetMapUpdateCallback(map_update_callback_);
@@ -123,7 +123,7 @@ void LocSystem::SetRecentPoseCallback(RecentPoseCallback callback) {
 void LocSystem::SetScanCallback(ScanCallback callback) {
     scan_callback_ = std::move(callback);
     if (loc_) {
-        loc_->SetScanCallback(scan_callback_);
+        loc_->SetMatchedScanCallback(scan_callback_);
     }
 }
 

@@ -278,6 +278,11 @@ Original dataset addresses:
 
 ### Localization Test
 
+With `system.with_rviz` enabled, subscribers to `/localization/current_scan` receive each valid LIO scan
+in `map` once localization succeeds, including scans during zero-velocity updates. The timestamp is the
+end of the scan. The `lidar_loc.loc_on_kf` setting controls map matching. Both `/localization/local_map`
+and `/localization/lidar_loc_path` still update from map matches.
+
 1. Real-time localization
     - Start the node with `ros2 launch lightning loc_online.launch.py`.
     - With the robot stopped, load a map with `ros2 service call /localization/load_map lightning/srv/LoadMap "{map_path: ''}"`.

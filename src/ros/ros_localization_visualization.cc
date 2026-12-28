@@ -154,11 +154,11 @@ PointCloudType::Ptr RosLocalizationVisualization::FlattenClouds(
     return flattened;
 }
 
-PointCloudType::Ptr RosLocalizationVisualization::TransformCloudToMap(const CloudPtr& cloud,
-                                                                       const SE3& pose) const {
+PointCloudType::Ptr RosLocalizationVisualization::TransformCloudToMap(const PointCloudType& cloud,
+                                                                     const SE3& pose) const {
     auto transformed = std::make_shared<PointCloudType>();
-    transformed->header = cloud->header;
-    pcl::transformPointCloud(*cloud, *transformed, pose.matrix());
+    transformed->header = cloud.header;
+    pcl::transformPointCloud(cloud, *transformed, pose.matrix());
     transformed->width = static_cast<std::uint32_t>(transformed->size());
     transformed->height = 1;
     transformed->is_dense = false;
@@ -282,21 +282,28 @@ void RosLocalizationVisualization::PublishNavState(const NavState& state) {
     }
 }
 
-void RosLocalizationVisualization::PublishScan(const CloudPtr& cloud, const SE3& pose) {
+bool RosLocalizationVisualization::HasCurrentScanSubscribers() const {
+    return current_scan_pub_->get_subscription_count() > 0;
+}
+
+void RosLocalizationVisualization::PublishCurrentScan(const CloudConstPtr& cloud, const SE3& map_from_imu,
+                                                      double timestamp) {
+    const auto transformed = TransformCloudToMap(*cloud, map_from_imu);
+    current_scan_pub_->publish(ToPointCloudMessage(*transformed, ToRosTime(timestamp)));
+}
+
+void RosLocalizationVisualization::PublishMatchedScan(const CloudPtr& cloud, const SE3& pose) {
     std::lock_guard<std::mutex> publish_lock(publish_mutex_);
     if (!cloud || cloud->empty() || !IsFinitePose(pose)) {
         return;
     }
 
-    auto transformed = TransformCloudToMap(cloud, pose);
-    const auto stamp = GetCloudStamp(*transformed);
+    auto transformed = local_map_max_scans_ > 0 ? TransformCloudToMap(*cloud, pose) : nullptr;
+    const auto stamp = GetCloudStamp(*cloud);
     const rclcpp::Time scan_stamp(stamp, RCL_ROS_TIME);
-    PointCloudMessage current_scan_message = ToPointCloudMessage(*transformed, stamp);
-    PointCloudMessage local_map_message;
     nav_msgs::msg::Path lidar_loc_path;
     visualization_msgs::msg::MarkerArray markers;
     std::deque<PointCloudType::Ptr> local_map_scans;
-    bool publish_local_map = false;
     bool publish_path = false;
 
     {
@@ -305,8 +312,8 @@ void RosLocalizationVisualization::PublishScan(const CloudPtr& cloud, const SE3&
         latest_lidar_loc_pose_ = pose;
         has_lidar_loc_pose_ = true;
 
-        if (local_map_max_scans_ > 0) {
-            scan_history_.emplace_back(std::make_shared<PointCloudType>(*transformed));
+        if (transformed) {
+            scan_history_.emplace_back(std::move(transformed));
             while (scan_history_.size() > local_map_max_scans_) {
                 scan_history_.pop_front();
             }
@@ -319,11 +326,11 @@ void RosLocalizationVisualization::PublishScan(const CloudPtr& cloud, const SE3&
         lidar_loc_path_.header.frame_id = kMapFrame;
         lidar_loc_path_.header.stamp = stamp;
 
-        publish_local_map = local_map_publish_period_sec_ <= 0.0 || !has_local_map_publish_stamp_ ||
-                            (scan_stamp > last_local_map_publish_stamp_ &&
-                             (scan_stamp - last_local_map_publish_stamp_).seconds() >=
-                                 local_map_publish_period_sec_);
-        if (publish_local_map && !scan_history_.empty()) {
+        const bool local_map_due =
+            local_map_publish_period_sec_ <= 0.0 || !has_local_map_publish_stamp_ ||
+            (scan_stamp > last_local_map_publish_stamp_ &&
+             (scan_stamp - last_local_map_publish_stamp_).seconds() >= local_map_publish_period_sec_);
+        if (local_map_due && !scan_history_.empty() && local_map_pub_->get_subscription_count() > 0) {
             local_map_scans = scan_history_;
             last_local_map_publish_stamp_ = scan_stamp;
             has_local_map_publish_stamp_ = true;
@@ -341,7 +348,7 @@ void RosLocalizationVisualization::PublishScan(const CloudPtr& cloud, const SE3&
         lidar_loc_marker_published_ = has_lidar_loc_pose_;
     }
 
-    if (publish_local_map && !local_map_scans.empty()) {
+    if (!local_map_scans.empty()) {
         PointCloudType local_map;
         std::size_t point_count = 0;
         for (const auto& scan : local_map_scans) {
@@ -354,12 +361,7 @@ void RosLocalizationVisualization::PublishScan(const CloudPtr& cloud, const SE3&
         local_map.width = static_cast<std::uint32_t>(local_map.size());
         local_map.height = 1;
         local_map.is_dense = false;
-        local_map_message = ToPointCloudMessage(local_map, stamp);
-    }
-
-    current_scan_pub_->publish(std::move(current_scan_message));
-    if (publish_local_map && !local_map_message.data.empty()) {
-        local_map_pub_->publish(std::move(local_map_message));
+        local_map_pub_->publish(ToPointCloudMessage(local_map, stamp));
     }
     if (publish_path) {
         lidar_loc_path_pub_->publish(std::move(lidar_loc_path));

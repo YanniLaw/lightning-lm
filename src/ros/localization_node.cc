@@ -224,12 +224,21 @@ std::unique_ptr<sys::SensorDispatcher> LocalizationNode::CreateDispatcher(loc::L
 }
 
 void LocalizationNode::ResetVisualization() {
+    {
+        std::lock_guard<std::mutex> lock(map_correction_mutex_);
+        map_from_local_.reset();
+    }
     if (ui_) {
         ui_->Reset();
     }
     if (visualization_) {
         visualization_->Reset();
     }
+}
+
+std::optional<SE3> LocalizationNode::GetMapFromLocal() {
+    std::lock_guard<std::mutex> lock(map_correction_mutex_);
+    return map_from_local_;
 }
 
 void LocalizationNode::PublishMap(const std::map<int, CloudPtr>& static_cloud,
@@ -244,7 +253,6 @@ void LocalizationNode::PublishMap(const std::map<int, CloudPtr>& static_cloud,
 }
 
 void LocalizationNode::RegisterOutputCallbacks(loc::Localization& localization) {
-    // Pangolin and RViz consume the same core output.
     if (ui_ || visualization_) {
         localization.SetNavStateCallback([this](const NavState& state) {
             if (ui_) {
@@ -254,12 +262,12 @@ void LocalizationNode::RegisterOutputCallbacks(loc::Localization& localization) 
                 visualization_->PublishNavState(state);
             }
         });
-        localization.SetScanCallback([this](const CloudPtr& cloud, const SE3& pose) {
+        localization.SetMatchedScanCallback([this](const CloudPtr& cloud, const SE3& pose) {
             if (ui_) {
                 ui_->UpdateScan(cloud, pose);
             }
             if (visualization_) {
-                visualization_->PublishScan(cloud, pose);
+                visualization_->PublishMatchedScan(cloud, pose);
             }
         });
         localization.SetMapUpdateCallback(
@@ -271,12 +279,29 @@ void LocalizationNode::RegisterOutputCallbacks(loc::Localization& localization) 
     if (ui_) {
         localization.SetRecentPoseCallback([this](const SE3& pose) { ui_->UpdateRecentPose(pose); });
     }
-    if (pose_publisher_) {
+    if (visualization_) {
+        localization.SetCurrentScanCallback(
+            [this](const CloudConstPtr& cloud, const LIOState& state) {
+                const auto map_from_local = GetMapFromLocal();
+                if (map_from_local) {
+                    visualization_->PublishCurrentScan(cloud, *map_from_local * state.pose, state.timestamp);
+                }
+            },
+            [this] { return visualization_->HasCurrentScanSubscribers(); });
+    }
+    if (pose_publisher_ || visualization_) {
         localization.SetResultCallback([this](const loc::LocalizationResult& result) {
-            if (!result.valid_ || (pose_publisher_->RequiresLocalPose() && !result.rel_pose_set_)) {
+            if (!result.valid_) {
                 return;
             }
-            pose_publisher_->PublishPose(result.timestamp_, result.pose_, result.rel_pose_);
+            if (visualization_ && result.rel_pose_set_) {
+                // 用 PGO 同一时刻的全局和局部位姿计算校正，扫描仍使用自己的帧末位姿。
+                std::lock_guard<std::mutex> lock(map_correction_mutex_);
+                map_from_local_ = result.pose_ * result.rel_pose_.inverse();
+            }
+            if (pose_publisher_ && (!pose_publisher_->RequiresLocalPose() || result.rel_pose_set_)) {
+                pose_publisher_->PublishPose(result.timestamp_, result.pose_, result.rel_pose_);
+            }
         });
     }
 }

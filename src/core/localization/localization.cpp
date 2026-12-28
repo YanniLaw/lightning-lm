@@ -68,7 +68,12 @@ bool Localization::StartTracking(std::string* error) {
         return false;
     }
 
-    lio_->SetResultCallback([this](const LIOResult& result) { HandleLIOResult(result); });
+    lio_->SetResultCallback(
+        [this](const LIOResult& result) { HandleLIOResult(result); },
+        [this] {
+            return current_scan_callback_ && initialization_state_ == InitializationState::kTracking &&
+                   (!needs_display_cloud_ || needs_display_cloud_());
+        });
     lio_->SetPredictionCallback([this](const LIOState& state) { HandleLIOPrediction(state); });
 
     LIOOptions lio_options;
@@ -201,6 +206,12 @@ void Localization::HandleLIOResult(const LIOResult& result) {
     if (state == InitializationState::kWaitingForPose) {
         return;
     }
+
+    // 实时显示使用本帧点云，只有下方的地图匹配受关键帧筛选影响。
+    if (current_scan_callback_ && result.display_cloud) {
+        current_scan_callback_(result.display_cloud, result.state);
+    }
+
     // ZUPT 不产生关键帧，静止状态切换时仍需通知定位线程。
     const bool parking_changed = parking != last_scan_parked_;
     if (!initializing && options_.loc_on_kf_ && !result.keyframe_selected && !parking_changed) {
@@ -236,9 +247,9 @@ void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
         initialization_state_ = InitializationState::kTracking;
     }
 
-    if (scan_callback_ && res.lidar_loc_valid_ && initialization_state_ == InitializationState::kTracking) {
+    if (matched_scan_callback_ && res.lidar_loc_valid_ && initialization_state_ == InitializationState::kTracking) {
         // The cloud is in the actual IMU frame; pose is T_WI.
-        scan_callback_(scan_undist, res.pose_);
+        matched_scan_callback_(scan_undist, res.pose_);
     }
 
     if (loc_state_callback_) {

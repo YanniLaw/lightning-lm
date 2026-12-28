@@ -86,7 +86,8 @@ class Localization {
     using LocStateCallback = std::function<void(LocalizationStatus status)>;
     using NavStateCallback = std::function<void(const NavState&)>;
     using RecentPoseCallback = std::function<void(const SE3&)>;
-    using ScanCallback = std::function<void(const CloudPtr&, const SE3&)>;
+    using CurrentScanCallback = std::function<void(const CloudConstPtr&, const LIOState&)>;
+    using MatchedScanCallback = std::function<void(const CloudPtr&, const SE3&)>;
     using MapUpdateCallback =
         std::function<void(const std::map<int, CloudPtr>&, const std::map<int, CloudPtr>&)>;
 
@@ -98,7 +99,11 @@ class Localization {
     void SetRecentPoseCallback(RecentPoseCallback callback) {
         recent_pose_callback_ = std::move(callback);
     }
-    void SetScanCallback(ScanCallback callback) { scan_callback_ = std::move(callback); }
+    void SetCurrentScanCallback(CurrentScanCallback callback, LIO::DisplayCloudCheck needs_display_cloud = {}) {
+        current_scan_callback_ = std::move(callback);
+        needs_display_cloud_ = std::move(needs_display_cloud);
+    }
+    void SetMatchedScanCallback(MatchedScanCallback callback) { matched_scan_callback_ = std::move(callback); }
     void SetMapUpdateCallback(MapUpdateCallback callback);
 
     // void SetPathCallback(std::function<void(const nav_msgs::msg::Path& path)>&& callback);
@@ -140,7 +145,9 @@ class Localization {
     LocStateCallback loc_state_callback_;
     NavStateCallback nav_state_callback_;
     RecentPoseCallback recent_pose_callback_;
-    ScanCallback scan_callback_;
+    CurrentScanCallback current_scan_callback_;
+    LIO::DisplayCloudCheck needs_display_cloud_;
+    MatchedScanCallback matched_scan_callback_;
     MapUpdateCallback map_update_callback_;
 
     /// 输入检查

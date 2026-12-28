@@ -48,6 +48,7 @@ class LocalizationNode final : public rclcpp::Node {
     void StopDispatcher(sys::SensorDispatcher::StopMode mode);
     void RegisterOutputCallbacks(loc::Localization& localization);
     void ResetVisualization();
+    std::optional<SE3> GetMapFromLocal();
     void PublishMap(const std::map<int, CloudPtr>& static_cloud,
                     const std::map<int, CloudPtr>& dynamic_cloud);
     void HandleInitialPose(geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr message);
@@ -70,6 +71,8 @@ class LocalizationNode final : public rclcpp::Node {
     std::shared_ptr<ui::PangolinWindow> ui_;
     std::shared_ptr<RosLocalizationVisualization> visualization_;
     std::unique_ptr<PosePublisher> pose_publisher_;
+    std::mutex map_correction_mutex_;
+    std::optional<SE3> map_from_local_;
 
     rclcpp::CallbackGroup::SharedPtr imu_callback_group_;
     rclcpp::CallbackGroup::SharedPtr lidar_callback_group_;

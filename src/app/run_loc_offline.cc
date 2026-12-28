@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
     if (ui) {
         loc.SetNavStateCallback([ui](const NavState& state) { ui->UpdateNavState(state); });
         loc.SetRecentPoseCallback([ui](const SE3& pose) { ui->UpdateRecentPose(pose); });
-        loc.SetScanCallback([ui](const CloudPtr& cloud, const SE3& pose) { ui->UpdateScan(cloud, pose); });
+        loc.SetMatchedScanCallback([ui](const CloudPtr& cloud, const SE3& pose) { ui->UpdateScan(cloud, pose); });
         loc.SetMapUpdateCallback(
             [ui](const std::map<int, CloudPtr>& static_cloud,
                  const std::map<int, CloudPtr>& dynamic_cloud) {

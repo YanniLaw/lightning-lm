@@ -27,7 +27,9 @@ class RosLocalizationVisualization final {
                                  std::size_t local_map_max_scans, double path_publish_hz);
 
     void PublishNavState(const NavState& state);
-    void PublishScan(const CloudPtr& cloud, const SE3& pose);
+    bool HasCurrentScanSubscribers() const;
+    void PublishCurrentScan(const CloudConstPtr& cloud, const SE3& map_from_imu, double timestamp);
+    void PublishMatchedScan(const CloudPtr& cloud, const SE3& pose);
     void PublishMap(const std::map<int, CloudPtr>& static_cloud,
                     const std::map<int, CloudPtr>& dynamic_cloud);
     void Reset();
@@ -43,7 +45,7 @@ class RosLocalizationVisualization final {
     PointCloudMessage ToPointCloudMessage(const PointCloudType& cloud,
                                           const builtin_interfaces::msg::Time& stamp) const;
     PointCloudType::Ptr FlattenClouds(const std::map<int, CloudPtr>& clouds) const;
-    PointCloudType::Ptr TransformCloudToMap(const CloudPtr& cloud, const SE3& pose) const;
+    PointCloudType::Ptr TransformCloudToMap(const PointCloudType& cloud, const SE3& pose) const;
 
     builtin_interfaces::msg::Time GetFallbackStamp() const;
     builtin_interfaces::msg::Time GetCloudStamp(const PointCloudType& cloud) const;
@@ -67,8 +69,7 @@ class RosLocalizationVisualization final {
     const std::size_t local_map_max_scans_;
     const double path_publish_period_sec_;
 
-    // Callbacks can originate from multiple localization worker threads.  A
-    // single publication lock preserves snapshot order across all topics.
+    // Serialize map, path and marker snapshots. Current scans come from the LIO thread alone.
     mutable std::mutex publish_mutex_;
     mutable std::mutex mutex_;
     nav_msgs::msg::Path fused_path_;

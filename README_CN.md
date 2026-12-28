@@ -171,6 +171,8 @@ Ubuntu 20.04 应该也可行，未测试。
 
 ### 定位测试
 
+首次定位成功后，若已开启 `system.with_rviz`，订阅 `/localization/current_scan` 即可查看每帧有效的 LIO 点云。点云使用 `map` 坐标系和扫描结束时间，静止时的零速更新也会刷新点云。`lidar_loc.loc_on_kf` 控制地图匹配，`/localization/local_map` 和 `/localization/lidar_loc_path` 仍按匹配结果更新。
+
 1. 实时定位
     - 运行 `ros2 launch lightning loc_online.launch.py`。机器人停稳后调用下方服务加载地图，空路径使用配置中的 `system.map_path`。
     - 地图加载成功后 LIO 开始运行。通过 RViz 的 `2D Pose Estimate` 或 `/localization/set_initial_pose` 设置真实 IMU 在 `map` 中的位姿。服务支持完整三维姿态，包括安装倾角。首次有效全局定位前不会发出动态 TF。
