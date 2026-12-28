@@ -106,6 +106,7 @@ inline void ImuProcess::Reset() {
 
     imu_need_init_ = true;
     init_iter_num_ = 1;
+    filter_ = IMUFilter{};
     imu_queue_.clear();
     imu_pose_.clear();
     last_imu_.reset(new lightning::IMU());
@@ -185,9 +186,14 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 
 inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out) {
     /*** add the imu_ of the last frame-tail to the of current frame-head ***/
-    auto v_imu = meas.imu_;
-    v_imu.push_front(last_imu_);
-    const double &imu_end_time = v_imu.back()->timestamp;
+    // 上一帧末样本已滤波，只处理新样本，保留调用方的原始观测。
+    std::vector<IMU> v_imu;
+    v_imu.reserve(meas.imu_.size() + 1);
+    v_imu.push_back(*last_imu_);
+    for (const auto &imu : meas.imu_) {
+        v_imu.push_back(use_imu_filter_ ? filter_.Filter(*imu) : *imu);
+    }
+    const double imu_end_time = v_imu.back().timestamp;
 
     const double &pcl_beg_time = meas.lidar_begin_time_;
     const double &pcl_end_time = meas.lidar_end_time_;
@@ -195,7 +201,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** Initialize IMU pose ***/
     auto imu_state = kf_state.GetX();
     imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    // 初始状态对应上次预测结束时刻，点云时间则相对本帧起点。
+    const double start_offset = imu_state.timestamp_ - pcl_beg_time;
+    imu_pose_.emplace_back(start_offset, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -205,29 +213,22 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     Vec3d acc = Vec3d::Zero();
     Vec3d gyro = Vec3d::Zero();
 
-    if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
-        }
-    }
-
     for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
         auto &&head = *(it_imu);
         auto &&tail = *(it_imu + 1);
 
-        if (tail->timestamp < last_lidar_end_time_) {
+        if (tail.timestamp < last_lidar_end_time_) {
             continue;
         }
 
-        angvel_avr = .5 * (head->angular_velocity + tail->angular_velocity);
-        acc_avr = .5 * (head->linear_acceleration + tail->linear_acceleration);
+        angvel_avr = .5 * (head.angular_velocity + tail.angular_velocity);
+        acc_avr = .5 * (head.linear_acceleration + tail.linear_acceleration);
         acc_avr = acc_avr * acc_scale_factor_;
 
-        if (head->timestamp < last_lidar_end_time_) {
-            dt = tail->timestamp - last_lidar_end_time_;
+        if (head.timestamp < last_lidar_end_time_) {
+            dt = tail.timestamp - last_lidar_end_time_;
         } else {
-            dt = tail->timestamp - head->timestamp;
+            dt = tail.timestamp - head.timestamp;
         }
 
         acc = acc_avr;
@@ -235,7 +236,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 
         if (dt > 0.1) {
             LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime((*it_imu)->timestamp);
+            kf_state.SetTime(it_imu->timestamp);
             break;
         }
 
@@ -257,18 +258,23 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             acc_s_last_[i] += imu_state.grav_[i];
         }
 
-        double &&offs_t = tail->timestamp - pcl_beg_time;
+        double &&offs_t = tail.timestamp - pcl_beg_time;
         imu_pose_.emplace_back(
             Pose6D(offs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
     }
 
     /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    // 补齐末段轨迹，避免将已超前的 IMU 状态再次向前预测。
+    dt = pcl_end_time - imu_end_time;
+    if (dt > 0.0) {
+        kf_state.Predict(dt, Q_, gyro, acc);
+        const auto &end_state = kf_state.GetX();
+        imu_pose_.emplace_back(pcl_end_time - pcl_beg_time, acc_s_last_, angvel_last_, end_state.vel_,
+                               end_state.pos_, end_state.rot_.matrix());
+    }
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = std::make_shared<IMU>(v_imu.back());
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -291,7 +297,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl != pcl_out->points.rend() && it_pcl->time / double(1000) > head->offset_time; ++it_pcl) {
+        for (; it_pcl != pcl_out->points.rend() && it_pcl->time / double(1000) >= head->offset_time; ++it_pcl) {
             dt = it_pcl->time / double(1000) - head->offset_time;
 
             /// dt 有时候存在非法数据
@@ -339,6 +345,9 @@ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudP
         auto imu_state = kf_state.GetX();
         if (init_iter_num_ > max_init_count_) {
             imu_need_init_ = false;
+            if (use_imu_filter_) {
+                last_imu_ = std::make_shared<IMU>(filter_.Filter(*last_imu_));
+            }
 
             cov_acc_ = cov_acc_scale_;
             cov_gyr_ = cov_gyr_scale_;
