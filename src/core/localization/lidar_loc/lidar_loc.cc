@@ -322,7 +322,7 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     assert(input != nullptr && !input->empty());
 
     // 使用功能点的位置进行定位初始化
-    double fitness_score;
+    double fitness_score = 0.0;
     SE3 pose_esti = fp_pose;
     CloudPtr output_cloud(new PointCloudType);
     if (options_.enable_yaw_search_) {

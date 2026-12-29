@@ -221,7 +221,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** Initialize IMU pose ***/
     auto imu_state = kf_state.GetX();
     imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    // 上次传播的结束时刻与本帧首点时刻可能不同。
+    const double start_offset = imu_state.timestamp_ - pcl_beg_time;
+    imu_pose_.emplace_back(start_offset, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -294,9 +296,15 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     }
 
     /*** calculated the pos and attitude prediction at the frame-end ***/
-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-    dt = note * (pcl_end_time - imu_end_time);
-    kf_state.Predict(dt, Q_, gyro, acc);
+    dt = pcl_end_time - imu_end_time;
+    if (dt > 0.0) {
+        // 末段沿用最后的 IMU 输入，使用本段起点姿态计算世界系加速度。
+        acc_s_last_ = imu_state.rot_ * (acc - imu_state.Getba()) + imu_state.grav_;
+        kf_state.Predict(dt, Q_, gyro, acc);
+        const auto &end_state = kf_state.GetX();
+        imu_pose_.emplace_back(pcl_end_time - pcl_beg_time, acc_s_last_, angvel_last_, end_state.vel_,
+                               end_state.pos_, end_state.rot_.matrix());
+    }
 
     imu_state = kf_state.GetX();
     last_imu_ = meas.imu_.back();
@@ -313,7 +321,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         return;
     }
 
-    auto it_pcl = pcl_out->points.end() - 1;
+    auto it_pcl = pcl_out->points.rbegin();
     for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
         auto head = it_kp - 1;
         auto tail = it_kp;
@@ -323,7 +331,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         acc_imu = (tail->acc);
         angvel_avr = (tail->gyr);
 
-        for (; it_pcl->time > head->offset_time && it_pcl != pcl_out->points.begin(); it_pcl--) {
+        for (; it_pcl != pcl_out->points.rend() && it_pcl->time >= head->offset_time; ++it_pcl) {
             dt = it_pcl->time - head->offset_time;
 
             /// dt 有时候存在非法数据
@@ -347,11 +355,12 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             it_pcl->x = p_compensate(0);
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
-
-            // if (it_pcl == pcl_out->points.begin()) {
-            //     break;
-            // }
         }
+    }
+
+    // 相邻扫描可能重叠。与轮速路径一致，剔除早于本次轨迹起点的未补偿点。
+    if (it_pcl != pcl_out->points.rend()) {
+        pcl_out->erase(pcl_out->begin(), it_pcl.base());
     }
 }
 
