@@ -83,8 +83,8 @@ bool Graph::DetachVertex(std::shared_ptr<Vertex> v) {
     }
 
     assert(it->second == v);
-    for (auto& iter : v->GetEdges()) {
-        auto e = iter;
+    const auto edges = v->GetEdges();
+    for (auto* e : edges) {
         for (size_t i = 0; i < e->GetVertices().size(); i++) {
             if (v.get() == e->GetVertex(i)) {
                 SetEdgeVertex(e, i, nullptr);
@@ -105,7 +105,7 @@ bool Graph::RemoveEdge(Edge* e) {
     /// note: 直接在edges里移除it会导致shared_ptr计数清零，e变为dangling pointer
     std::shared_ptr<Edge> edge_to_remove = *it;
     edges_.erase(it);
-    for (const auto& vit : e->GetVertices()) {
+    for (const auto& vit : edge_to_remove->GetVertices()) {
         if (vit == nullptr) {
             continue;
         }
@@ -138,11 +138,10 @@ bool Graph::RemoveVertex(std::shared_ptr<Vertex> v, bool detach) {
 
     assert(it->second == v);
 
-    // remove all edges which are entering or leaving v;
-    int cnt_removed_edges = 0;
-    for (auto& e : v->GetEdges()) {
+    // RemoveEdge 同时修改顶点的邻接表，遍历时保留原来的边列表。
+    const auto edges = v->GetEdges();
+    for (auto* e : edges) {
         RemoveEdge(e);
-        cnt_removed_edges++;
     }
 
     vertices_.erase(it);

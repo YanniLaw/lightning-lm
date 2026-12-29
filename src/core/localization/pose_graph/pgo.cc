@@ -279,8 +279,9 @@ bool PGO::ProcessLidarLoc(const LocalizationResult& loc_result) {
     }
 
     // 不允许时间回退
-    const double lidar_loc_delta_t = loc_result.timestamp_ - last_lidar_loc_input_time_;
-    if (last_lidar_loc_input_time_ > 0 && lidar_loc_delta_t < 0) {
+    const double lidar_loc_delta_t =
+        last_lidar_loc_input_time_ < 0 ? 0.0 : loc_result.timestamp_ - last_lidar_loc_input_time_;
+    if (lidar_loc_delta_t < 0) {
         LOG(ERROR) << "lidar loc 时间回退: " << lidar_loc_delta_t;
         return false;
     }
@@ -350,6 +351,12 @@ std::shared_ptr<PGOFrame> PGO::GetCurrentPGOFrame() const { return impl_->curren
 bool PGO::Reset() {
     UL lock(impl_->data_mutex_);
     last_lidar_loc_input_time_ = -1.0;
+    last_lidar_loc_time_ = 0.0;
+    localization_unusual_count_ = 0;
+    localization_unusual_tag_ = false;
+    imu_interruption_tag_ = false;
+    is_parking_ = false;
+    parking_result_ = LocalizationResult{};
     smoother_->Reset();
     return impl_->Reset();
 }

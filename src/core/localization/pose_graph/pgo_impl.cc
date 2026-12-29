@@ -3,6 +3,7 @@
 #include "core/robust_kernel/robust_kernel_all.h"
 #include "core/lightning_math.hpp"
 
+#include <algorithm>
 #include <boost/format.hpp>
 #include <cassert>
 #include <cmath>
@@ -58,7 +59,10 @@ PGOImpl::PGOImpl(Options options) {
     set6dnoise(lidar_odom_rel_noise_, options_.lidar_odom_pos_noise, options_.lidar_odom_ang_noise);
     set6dnoise(dr_rel_noise_, options_.dr_pos_noise, options_.dr_ang_noise);
 
-    // Setup solver
+    SetupOptimizer();
+}
+
+void PGOImpl::SetupOptimizer() {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
@@ -69,6 +73,19 @@ PGOImpl::PGOImpl(Options options) {
 bool PGOImpl::Reset() {
     LOG(WARNING) << "PGO is reset";
     CleanProblem();
+    // 增量求解器的矩阵结构属于旧窗口，重新创建以免复用旧的分解结果。
+    SetupOptimizer();
+    accumulated_frame_id_ = 0;
+    dr_pose_queue_.clear();
+    lidar_odom_pose_queue_.clear();
+    lidar_loc_pose_queue_.clear();
+    output_pose_queue_.clear();
+    result_ = LocalizationResult{};
+    lidar_odom_valid_ = true;
+    lidar_odom_valid_cnt_ = 0;
+    lidar_odom_conflict_with_dr_ = false;
+    lidar_odom_conflict_with_dr_cnt_ = 0;
+    is_in_map_ = false;
     frames_.clear();
     frames_by_id_.clear();
     current_frame_ = nullptr;
@@ -110,7 +127,6 @@ void PGOImpl::AddPGOFrame(std::shared_ptr<PGOFrame> pgo_frame) {
 
     pgo_frame->frame_id_ = accumulated_frame_id_++;
     current_frame_ = pgo_frame;
-    frames_by_id_.emplace(pgo_frame->frame_id_, pgo_frame);
 
     // 由于到达时间可能不一致，最好是插到正确的位置（仅限多线程，单线程没这问题）
     // 2023-02-16：在唯一触发源唯一的情况下，无需考虑到达时间不一致问题
@@ -165,8 +181,10 @@ bool PGOImpl::AssignLidarOdomPoseIfNeeded(std::shared_ptr<PGOFrame> frame) {
         } else {
             // lidarodom 不见得一定比 lidarloc 快。
             LOG(WARNING) << "PGOFrame (frame_id " << frame->frame_id_ << ") Interpolate on lidarOdom Failed!";
-            LOG(WARNING) << "PGOFrame time: " << std::fixed << std::setprecision(18) << frame->timestamp_
-                         << ", latest lidarOdom time: " << lidar_odom_pose_queue_.back().timestamp_;
+            if (!lidar_odom_pose_queue_.empty()) {
+                LOG(WARNING) << "PGOFrame time: " << std::fixed << std::setprecision(18) << frame->timestamp_
+                             << ", latest lidarOdom time: " << lidar_odom_pose_queue_.back().timestamp_;
+            }
             return false;
         }
     } else {
@@ -297,6 +315,7 @@ void PGOImpl::AddVertex() {
     /// NOTE: 在incremental模式下，optimizer可能会修改顶点的ID（需要代替过去的某个顶点），
     /// 这导致顶点ID与frame_id对应不上。这里我们将frame_id改成顶点ID
     current_frame_->frame_id_ = v->GetId();
+    frames_by_id_[current_frame_->frame_id_] = current_frame_;
 
     vertices_.emplace_back(v);
 }
@@ -340,17 +359,17 @@ void PGOImpl::AddLidarLocFactors() {
 }
 
 void PGOImpl::AddLidarOdomFactors() {
-    size_t num = lo_relative_constraints_num_;
+    int distance = 0;  // 增量优化会复用顶点 ID，按帧在窗口中的位置计算间隔
 
-    // 该循环负责在不直接相邻的帧之间也添加相对位姿约束，每一帧最多向后找‘num’帧；这个策略让graph更稳定
+    // 同时连接窗口内的非相邻帧，保持相对位姿约束的连续性。
     for (auto iter = frames_.rbegin(); iter != frames_.rend(); ++iter) {
         auto frame = *iter;
         if (frame == current_frame_) {
             continue;
         }
 
-        if ((current_frame_->frame_id_ - frame->frame_id_) >= num) {
-            continue;
+        if (++distance >= lo_relative_constraints_num_) {
+            break;
         }
 
         auto pre_key_frame = frame;
@@ -400,15 +419,15 @@ void PGOImpl::AddLidarOdomFactors() {
 }
 
 void PGOImpl::AddDRFactors() {
-    size_t num = dr_relative_constraints_num_;
+    int distance = 0;
     for (auto iter = frames_.rbegin(); iter != frames_.rend(); ++iter) {
         auto frame = *iter;
         if (frame == current_frame_) {
             continue;
         }
 
-        if ((current_frame_->frame_id_ - frame->frame_id_) >= num) {
-            continue;
+        if (++distance >= dr_relative_constraints_num_) {
+            break;
         }
 
         auto pre_key_frame = frame;
@@ -787,18 +806,27 @@ void PGOImpl::SetPgoGraphVertexes() {
 }
 
 void PGOImpl::SlideWindowAdaptively() {
-    // NOTE 由于这里的frames要和optimizer中的保持一致，所以只能移除最新的关键帧
-
-    // 保持窗口有一定宽度，但关键帧间距也不要太长
     if (frames_.size() < options_.PGO_MAX_FRAMES) {
         return;
     }
 
-    auto frame_to_remove = *(frames_.begin());
-    auto frame_to_keep = *(++frames_.begin());
-    Marginalize(frame_to_remove, frame_to_keep);
+    Marginalize(frames_.front(), frames_[1]);
+
+    // Miao 在下次添加顶点时复用最旧的 ID，这里只清理滑窗持有的引用。
+    const auto* oldest = vertices_.front().get();
+    auto remove_incident_edges = [oldest](auto& edges) {
+        edges.erase(std::remove_if(edges.begin(), edges.end(), [oldest](const auto& edge) {
+            const auto& vertices = edge->GetVertices();
+            return std::find(vertices.begin(), vertices.end(), oldest) != vertices.end();
+        }), edges.end());
+    };
+    remove_incident_edges(lidar_loc_edges_);
+    remove_incident_edges(lidar_odom_edges_);
+    remove_incident_edges(dr_edges_);
+    remove_incident_edges(prior_edges_);
+    vertices_.erase(vertices_.begin());
+    frames_by_id_.erase(frames_.front()->frame_id_);
     frames_.erase(frames_.begin());
-    frames_by_id_.erase(frame_to_remove->frame_id_);
     return;
 
     // 看是移除队头还是次新帧

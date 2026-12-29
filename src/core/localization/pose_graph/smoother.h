@@ -21,7 +21,7 @@ class PoseSmoother {
      * 构造器
      * @param factor 越接近于0,则越平滑（但滞后），越接近于1,则平滑效果越弱
      */
-    explicit PoseSmoother(double factor = 0.3) { smooth_factor_ = factor; }
+    explicit PoseSmoother(double factor = 0.3) : initial_smooth_factor_(factor), smooth_factor_(factor) {}
     PoseSmoother(const PoseSmoother&) = default;
 
     void PushDRPose(const SE3& dr_pose) {
@@ -105,7 +105,10 @@ class PoseSmoother {
 
     void Reset() {
         UL lock(data_mutex_);
+        dr_queue_.clear();
         pose_queue_.clear();
+        output_pose_ = SE3();
+        smooth_factor_ = initial_smooth_factor_;
         motion_effective_ = false;
     }
 
@@ -114,7 +117,8 @@ class PoseSmoother {
 
     bool motion_effective_ = true;  // DR的运动是否有效
     size_t max_size_ = 10;
-    double smooth_factor_ = 0.1;            // 平滑因子
+    const double initial_smooth_factor_;
+    double smooth_factor_;                  // 平滑因子
     double smoother_trans_limit_ = 5.0;     // 平滑器从输入到输出允许的最大平移量
     double smoother_trans_limit2_ = 2.0;    // 平滑器从输入到输出允许的最大平移量
     double smoother_dr_limit_trans_ = 0.3;  // 平滑器允许的DR跳变量
