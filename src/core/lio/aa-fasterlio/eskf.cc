@@ -22,6 +22,12 @@ void SymmetrizeAndFloorCovariance(CovType& P, double min_cov_diag) {
             P(i, i) = min_cov_diag;
         } else if (P(i, i) > 100.0) {
             LOG(WARNING) << "find too large diag in P: " << P(i, i);
+            if (std::isfinite(P(i, i))) {
+                // 同时缩放对应行和列，保持相关系数和协方差矩阵的半正定性。
+                const double scale = std::sqrt(100.0 / P(i, i));
+                P.row(i) *= scale;
+                P.col(i) *= scale;
+            }
             P(i, i) = 100.0;
         }
 
