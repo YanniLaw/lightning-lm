@@ -82,7 +82,7 @@ class LidarLoc {
     bool ProcessLO(const NavState& state);
 
     /// 处理拼接后点云
-    bool ProcessCloud(CloudPtr cloud_input);
+    bool ProcessCloud(CloudPtr cloud_input, double end_time = 0.0);
 
     /// 处理DR状态
     bool ProcessDR(const NavState& state);
@@ -148,7 +148,7 @@ class LidarLoc {
      * 对点云进行配准
      * @param input
      */
-    void Align(const CloudPtr& input);
+    void Align(const CloudPtr& input, double current_time);
 
     void HandleMatchFailure(const SE3& predicted_pose, double score);
 

@@ -93,8 +93,9 @@ int main(int argc, char** argv) {
         .AddLivoxCloudHandle(livox_topic,
                              [&loc, &preprocess](livox_ros_driver2::msg::CustomMsg::SharedPtr cloud) {
                                  CloudPtr scan;
-                                 if (preprocess.Process(*cloud, scan)) {
-                                     loc.ProcessLidar(scan);
+                                 double end_time = 0.0;
+                                 if (preprocess.Process(*cloud, scan, &end_time)) {
+                                     loc.ProcessLidar(scan, end_time);
                                  }
                                  usleep(1000);
                                  return true;

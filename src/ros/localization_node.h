@@ -57,7 +57,7 @@ class LocalizationNode final : public rclcpp::Node {
     void HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message);
     void HandleWheelOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message);
     std::optional<std::uint64_t> GetDispatcherGeneration();
-    void EnqueueScan(CloudPtr scan, std::uint64_t generation);
+    void EnqueueScan(CloudPtr scan, std::uint64_t generation, double end_time = 0.0);
 
     std::string config_path_;
     std::string default_map_path_;

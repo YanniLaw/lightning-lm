@@ -61,8 +61,11 @@ class SensorDispatcher final {
 
     using ImuCallback = std::function<void(const IMUPtr&)>;
     using ScanCallback = std::function<void(const CloudPtr&)>;
+    using TimedScanCallback = std::function<void(const CloudPtr&, double end_time)>;
     using WheelCallback = std::function<void(const OdomPtr&)>;
 
+    SensorDispatcher(Options options, ImuCallback imu_callback,
+                     TimedScanCallback scan_callback, WheelCallback wheel_callback);
     SensorDispatcher(Options options, ImuCallback imu_callback,
                      ScanCallback scan_callback,
                      WheelCallback wheel_callback = {});
@@ -78,7 +81,7 @@ class SensorDispatcher final {
     InputResult AddImu(IMUPtr imu);
 
     /// Add a shared scan, evicting the oldest queued scans if needed.
-    InputResult AddPointCloud(CloudPtr scan);
+    InputResult AddPointCloud(CloudPtr scan, double end_time = 0.0);
     InputResult AddWheelOdometry(OdomPtr data);
 
     /// Stop accepting input and wait for the worker according to mode.
@@ -93,6 +96,7 @@ class SensorDispatcher final {
    private:
     struct PendingScan {
         CloudPtr data;
+        double end_time = 0.0;
         std::size_t bytes = 0;
         std::chrono::steady_clock::time_point queued_at;
     };
@@ -107,7 +111,7 @@ class SensorDispatcher final {
     struct Task {
         TaskType type = TaskType::kNone;
         IMUPtr imu;
-        CloudPtr scan;
+        LidarScan scan;
         OdomPtr wheel;
     };
 
@@ -116,13 +120,13 @@ class SensorDispatcher final {
 
     bool SelectTaskLocked(Task& task);
     double OldestScanWaitSecondsLocked() const;
-    CloudPtr PopScanLocked();
+    LidarScan PopScanLocked();
     void CancelQueuedWorkLocked();
     void Run();
 
     const Options options_;
     const ImuCallback imu_callback_;
-    const ScanCallback scan_callback_;
+    const TimedScanCallback scan_callback_;
     const WheelCallback wheel_callback_;
 
     mutable std::mutex mutex_;

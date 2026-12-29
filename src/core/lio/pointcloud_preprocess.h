@@ -21,10 +21,10 @@ class PointCloudPreprocess {
     const SE3& GetImuFromLidar() const { return imu_from_lidar_; }
     /// processors
     bool Process(const sensor_msgs::msg::PointCloud2 &msg, CloudPtr &output);
-    bool Process(const livox_ros_driver2::msg::CustomMsg &msg, CloudPtr &output);
+    bool Process(const livox_ros_driver2::msg::CustomMsg &msg, CloudPtr &output, double *end_time = nullptr);
 
    private:
-    void HandleLivox(const livox_ros_driver2::msg::CustomMsg &msg);
+    double HandleLivox(const livox_ros_driver2::msg::CustomMsg &msg);
     void Oust64Handler(const sensor_msgs::msg::PointCloud2 &msg);
     void VelodyneHandler(const sensor_msgs::msg::PointCloud2 &msg);
     void RoboSenseHandler(const sensor_msgs::msg::PointCloud2 &msg);

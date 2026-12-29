@@ -60,7 +60,7 @@ class Localization {
     bool IsCurrentMap(const std::string& map_path) const;
 
     /// Process a transport-independent lidar scan.
-    bool ProcessLidar(const CloudPtr& scan);
+    bool ProcessLidar(const CloudPtr& scan, double end_time = 0.0);
 
     /// Process an internal IMU sample.
     void ProcessIMU(const IMUPtr& imu);
@@ -80,7 +80,7 @@ class Localization {
     void Finish();
 
     /// 异步处理函数
-    void LidarLocProcCloud(CloudPtr);
+    void LidarLocProcCloud(const LidarScan& scan);
 
     using ResultCallback = std::function<void(const LocalizationResult& result)>;
     using LocStateCallback = std::function<void(LocalizationStatus status)>;
@@ -133,7 +133,7 @@ class Localization {
     std::shared_ptr<LidarLoc> lidar_loc_;
 
     /// TODO async 处理
-    sys::AsyncMessageProcess<CloudPtr> lidar_loc_proc_cloud_;  // lidar loc 处理点云
+    sys::AsyncMessageProcess<LidarScan> lidar_loc_proc_cloud_;  // lidar loc 处理点云
     bool last_scan_parked_ = false;
 
     /// 结果数据 =====================================================================================================

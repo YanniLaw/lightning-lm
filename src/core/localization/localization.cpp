@@ -121,7 +121,7 @@ bool Localization::StartTracking(std::string* error) {
     // 允许跳帧
     lidar_loc_proc_cloud_.SetSkipParam(options_.enable_lidar_loc_skip_, options_.lidar_loc_skip_num_);
 
-    lidar_loc_proc_cloud_.SetProcFunc([this](CloudPtr cloud) { LidarLocProcCloud(cloud); });
+    lidar_loc_proc_cloud_.SetProcFunc([this](const LidarScan& scan) { LidarLocProcCloud(scan); });
 
     if (options_.online_mode_) {
         lidar_loc_proc_cloud_.Start();
@@ -151,7 +151,7 @@ bool Localization::StartTracking(std::string* error) {
     return true;
 }
 
-bool Localization::ProcessLidar(const CloudPtr& scan) {
+bool Localization::ProcessLidar(const CloudPtr& scan, double end_time) {
     if (!scan || scan->header.stamp == 0 || scan->empty()) {
         return false;
     }
@@ -161,7 +161,7 @@ bool Localization::ProcessLidar(const CloudPtr& scan) {
         return false;
     }
 
-    const LIOInputStatus status = lio_->AddPointCloud(scan);
+    const LIOInputStatus status = lio_->AddPointCloud(scan, end_time);
     if (status != LIOInputStatus::kAccepted) {
         LOG(WARNING) << "reject lidar input in localization: " << static_cast<int>(status);
         return false;
@@ -225,20 +225,21 @@ void Localization::HandleLIOResult(const LIOResult& result) {
     }
 
     last_scan_parked_ = !initializing && parking;
-    auto scan = std::make_shared<PointCloudType>(*projected_cloud);
+    // 拼接点云可能含历史点，匹配时刻使用当前帧去畸变的目标时间。
+    LidarScan scan{std::make_shared<PointCloudType>(*projected_cloud), result.state.timestamp};
     if (options_.online_mode_) {
         if (initializing || parking_changed) {
             lidar_loc_proc_cloud_.CleanSkipCnt();
         }
-        lidar_loc_proc_cloud_.AddMessage(std::move(scan));
+        lidar_loc_proc_cloud_.AddMessage(scan);
     } else {
-        LidarLocProcCloud(std::move(scan));
+        LidarLocProcCloud(scan);
     }
 }
 
 // 执行地图匹配，提供全局定位观测并触发 PGO 优化
-void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
-    if (!lidar_loc_->ProcessCloud(scan_undist)) {
+void Localization::LidarLocProcCloud(const LidarScan& scan) {
+    if (!lidar_loc_->ProcessCloud(scan.cloud, scan.end_time)) {
         return;
     }
 
@@ -249,7 +250,7 @@ void Localization::LidarLocProcCloud(CloudPtr scan_undist) {
 
     if (matched_scan_callback_ && res.lidar_loc_valid_ && initialization_state_ == InitializationState::kTracking) {
         // The cloud is in the actual IMU frame; pose is T_WI.
-        matched_scan_callback_(scan_undist, res.pose_);
+        matched_scan_callback_(scan.cloud, res.pose_);
     }
 
     if (loc_state_callback_) {

@@ -158,7 +158,7 @@ bool LidarLoc::Init(const std::string& config_path, std::shared_ptr<TiledMap> ma
     return true;
 }
 
-bool LidarLoc::ProcessCloud(CloudPtr cloud_input) {
+bool LidarLoc::ProcessCloud(CloudPtr cloud_input, double end_time) {
     assert(cloud_input != nullptr);
 
     if (cloud_input->empty() || cloud_input->size() < 50) {
@@ -176,7 +176,10 @@ bool LidarLoc::ProcessCloud(CloudPtr cloud_input) {
 
     current_scan_ = cloud_input;
 
-    Align(cloud_input);
+    if (end_time <= 0.0) {
+        end_time = math::ToSec(cloud_input->header.stamp) + lo::lidar_time_interval;
+    }
+    Align(cloud_input, end_time);
     return true;
 }
 
@@ -473,14 +476,13 @@ void LidarLoc::SetInitialPose(SE3 init_pose) {
               << ", quaternion (x y z w): " << initial_pose_.unit_quaternion().coeffs().transpose();
 }
 
-void LidarLoc::Align(const CloudPtr& input) {
+void LidarLoc::Align(const CloudPtr& input, double current_time) {
     // 输入必须非空
     assert(input != nullptr);
     // Finish the current alignment before accepting a new initial pose.
     UL initial_pose_lock(initial_pose_mutex_);
 
     // 点云去畸变定到了结束时间，所以该点云的定位也是到结束时间的
-    double current_time = math::ToSec(input->header.stamp) + lo::lidar_time_interval;
     current_timestamp_ = current_time;
 
     LOG(INFO) << "current time: " << std::fixed << std::setprecision(12) << current_timestamp_;

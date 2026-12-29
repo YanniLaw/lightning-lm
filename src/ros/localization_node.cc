@@ -217,7 +217,7 @@ std::unique_ptr<sys::SensorDispatcher> LocalizationNode::CreateDispatcher(loc::L
     auto dispatcher = std::make_unique<sys::SensorDispatcher>(
         options,
         [core = &localization](const IMUPtr& imu) { core->ProcessIMU(imu); },
-        [core = &localization](const CloudPtr& scan) { core->ProcessLidar(scan); },
+        [core = &localization](const CloudPtr& scan, double end_time) { core->ProcessLidar(scan, end_time); },
         [core = &localization](const OdomPtr& odom) { core->ProcessWheelOdometry(odom); });
     dispatcher->Start();
     return dispatcher;
@@ -399,8 +399,9 @@ void LocalizationNode::HandlePointCloud(sensor_msgs::msg::PointCloud2::ConstShar
 void LocalizationNode::HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr message) {
     const auto generation = GetDispatcherGeneration();
     CloudPtr scan;
-    if (generation && preprocess_.Process(*message, scan)) {
-        EnqueueScan(std::move(scan), *generation);
+    double end_time = 0.0;
+    if (generation && preprocess_.Process(*message, scan, &end_time)) {
+        EnqueueScan(std::move(scan), *generation, end_time);
     }
 }
 
@@ -412,13 +413,13 @@ std::optional<std::uint64_t> LocalizationNode::GetDispatcherGeneration() {
     return dispatcher_generation_;
 }
 
-void LocalizationNode::EnqueueScan(CloudPtr scan, std::uint64_t generation) {
+void LocalizationNode::EnqueueScan(CloudPtr scan, std::uint64_t generation, double end_time) {
     std::lock_guard<std::mutex> lock(input_mutex_);
     // StopDispatcher 移除分发器时递增代次，丢弃在切换前开始预处理的点云。
     if (generation != dispatcher_generation_) {
         return;
     }
-    sensor_dispatcher_->AddPointCloud(std::move(scan));
+    sensor_dispatcher_->AddPointCloud(std::move(scan), end_time);
 }
 
 void LocalizationNode::StopDispatcher(sys::SensorDispatcher::StopMode mode) {

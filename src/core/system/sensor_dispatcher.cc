@@ -14,6 +14,15 @@ namespace lightning::sys {
 SensorDispatcher::SensorDispatcher(Options options, ImuCallback imu_callback,
                                    ScanCallback scan_callback,
                                    WheelCallback wheel_callback)
+    : SensorDispatcher(options, std::move(imu_callback),
+                       [callback = std::move(scan_callback)](const CloudPtr& scan, double) {
+                           if (callback) callback(scan);
+                       },
+                       std::move(wheel_callback)) {}
+
+SensorDispatcher::SensorDispatcher(Options options, ImuCallback imu_callback,
+                                   TimedScanCallback scan_callback,
+                                   WheelCallback wheel_callback)
     : options_(options),
       imu_callback_(std::move(imu_callback)),
       scan_callback_(std::move(scan_callback)),
@@ -74,7 +83,7 @@ InputResult SensorDispatcher::AddImu(IMUPtr imu) {
     return InputResult::Accepted;
 }
 
-InputResult SensorDispatcher::AddPointCloud(CloudPtr scan) {
+InputResult SensorDispatcher::AddPointCloud(CloudPtr scan, double end_time) {
     if (!IsValidScan(scan)) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.rejected_invalid;
@@ -126,7 +135,7 @@ InputResult SensorDispatcher::AddPointCloud(CloudPtr scan) {
         ++stats_.dropped_scans;
     }
 
-    scan_queue_.push_back({std::move(scan), bytes, std::chrono::steady_clock::now()});
+    scan_queue_.push_back({std::move(scan), end_time, bytes, std::chrono::steady_clock::now()});
     last_accepted_scan_time_ = timestamp;
     queued_point_cloud_bytes_ += bytes;
     ++stats_.accepted_scans;
@@ -257,11 +266,11 @@ double SensorDispatcher::OldestScanWaitSecondsLocked() const {
         std::chrono::steady_clock::now() - scan_queue_.front().queued_at).count();
 }
 
-CloudPtr SensorDispatcher::PopScanLocked() {
+LidarScan SensorDispatcher::PopScanLocked() {
     stats_.max_scan_queue_wait_seconds =
         std::max(stats_.max_scan_queue_wait_seconds, OldestScanWaitSecondsLocked());
     auto& oldest = scan_queue_.front();
-    CloudPtr scan = std::move(oldest.data);
+    LidarScan scan{std::move(oldest.data), oldest.end_time};
     queued_point_cloud_bytes_ -= oldest.bytes;
     scan_queue_.pop_front();
     return scan;
@@ -315,7 +324,7 @@ void SensorDispatcher::Run() {
               ++stats_.processed_wheel;
             } else if (task.type == TaskType::kScan) {
               if (scan_callback_) {
-                scan_callback_(task.scan);
+                scan_callback_(task.scan.cloud, task.scan.end_time);
               }
               std::lock_guard<std::mutex> lock(mutex_);
               ++stats_.processed_scans;

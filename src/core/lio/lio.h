@@ -52,7 +52,8 @@ class LIO {
     virtual LIOInputStatus AddImu(const IMUPtr& imu) = 0;
     // Points are in the actual IMU frame; header.stamp is scan start in us.
     // After submission the caller must not modify the cloud; LIO is its writer.
-    virtual LIOInputStatus AddPointCloud(const CloudPtr& scan) = 0;
+    // end_time is the raw scan end in seconds. Zero uses the point offsets.
+    virtual LIOInputStatus AddPointCloud(const CloudPtr& scan, double end_time = 0.0) = 0;
     virtual LIOInputStatus AddWheelOdometry(const OdomPtr& data) = 0;
 
     virtual void Stop() = 0;

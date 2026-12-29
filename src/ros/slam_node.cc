@@ -239,11 +239,12 @@ void SlamNode::HandleLivox(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr mes
     return;
   }
   CloudPtr scan;
+  double end_time = 0.0;
   const TicToc preprocess_timer;
-  const bool has_scan = preprocess_.Process(*message, scan);
+  const bool has_scan = preprocess_.Process(*message, scan, &end_time);
   Timer::RecordTime("Livox preprocessing", preprocess_timer.toc());
   if (has_scan) {
-    system_->ProcessLidar(scan);
+    system_->ProcessLidar(scan, end_time);
   }
 }
 

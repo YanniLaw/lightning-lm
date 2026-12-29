@@ -78,7 +78,7 @@ class SlamSystem {
     void ProcessIMU(const lightning::IMUPtr& imu);
 
     /// Process a transport-independent lidar scan.
-    bool ProcessLidar(const CloudPtr& cloud);
+    bool ProcessLidar(const CloudPtr& cloud, double end_time = 0.0);
 
     /// Register consumers before starting the system.
     void SetLIODataCallback(LIO::DataCallback callback, LIO::IvoxPublishCheck publish_ivox = {});
@@ -99,7 +99,7 @@ class SlamSystem {
 
    private:
     void ProcessIMUOnWorker(const IMUPtr& imu);
-    bool ProcessLidarOnWorker(const CloudPtr& cloud);
+    bool ProcessLidarOnWorker(const CloudPtr& cloud, double end_time);
     void ProcessWheelOdometryOnWorker(const OdomPtr& data);
     void HandleLIOPrediction(const LIOState& state);
     void HandleLIOResult(const LIOResult& result);

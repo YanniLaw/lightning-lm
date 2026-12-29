@@ -81,7 +81,7 @@ class LaserMapping final : public LIO {
     }
 
     LIOInputStatus AddImu(const IMUPtr& imu) override;
-    LIOInputStatus AddPointCloud(const CloudPtr& scan) override;
+    LIOInputStatus AddPointCloud(const CloudPtr& scan, double end_time = 0.0) override;
     LIOInputStatus AddWheelOdometry(const OdomPtr& data) override;
     void Stop() override;
 
@@ -93,7 +93,7 @@ class LaserMapping final : public LIO {
 
     // These methods are implementation details behind the transport-neutral
     // AddImu() and AddPointCloud() entry points.
-    bool ProcessPointCloud(const CloudPtr& scan);
+    bool ProcessPointCloud(const CloudPtr& scan, double end_time);
     void ProcessIMU(const IMUPtr& imu);
     bool AdvanceImuPrediction(const IMUPtr& imu);
 
@@ -175,7 +175,7 @@ class LaserMapping final : public LIO {
 
     std::mutex mtx_buffer_;
 
-    std::deque<CloudPtr> lidar_buffer_;
+    std::deque<LidarScan> lidar_buffer_;
     std::deque<lightning::IMUPtr> imu_buffer_;
     std::deque<OdomPtr> odom_buffer_;
 

@@ -268,7 +268,7 @@ LIOInputStatus LaserMapping::AddImu(const IMUPtr& imu) {
     return LIOInputStatus::kAccepted;
 }
 
-LIOInputStatus LaserMapping::AddPointCloud(const CloudPtr& scan) {
+LIOInputStatus LaserMapping::AddPointCloud(const CloudPtr& scan, double end_time) {
     if (!running_.load()) {
         return LIOInputStatus::kNotRunning;
     }
@@ -280,7 +280,7 @@ LIOInputStatus LaserMapping::AddPointCloud(const CloudPtr& scan) {
     if (timestamp < last_timestamp_lidar_) {
         return LIOInputStatus::kTimeDiscontinuity;
     }
-    if (!ProcessPointCloud(scan)) {
+    if (!ProcessPointCloud(scan, end_time)) {
         return LIOInputStatus::kInvalidData;
     }
 
@@ -688,7 +688,7 @@ bool LaserMapping::SelectKeyframe() {
     return true;
 }
 
-bool LaserMapping::ProcessPointCloud(const CloudPtr& scan) {
+bool LaserMapping::ProcessPointCloud(const CloudPtr& scan, double end_time) {
     const double timestamp = math::ToSec(scan->header.stamp);
     if (timestamp <= 0.0) {
         LOG(ERROR) << "invalid lidar timestamp: " << timestamp;
@@ -702,7 +702,7 @@ bool LaserMapping::ProcessPointCloud(const CloudPtr& scan) {
         return false;
     }
 
-    lidar_buffer_.push_back(scan);
+    lidar_buffer_.push_back({scan, end_time});
     last_timestamp_lidar_ = timestamp;
     return true;
 }
@@ -716,29 +716,21 @@ bool LaserMapping::SyncPackages() {
     /*** push a lidar scan ***/
     if (!lidar_pushed_) {
         const auto& scan = lidar_buffer_.front();
-        measures_.scan_ = scan;
-        measures_.lidar_begin_time_ = math::ToSec(scan->header.stamp);
-        if (measures_.scan_->points.size() <= 1) {
+        measures_.scan_ = scan.cloud;
+        measures_.lidar_begin_time_ = math::ToSec(scan.cloud->header.stamp);
+        const bool has_raw_end = scan.end_time > measures_.lidar_begin_time_;
+        const double duration = has_raw_end ? scan.end_time - measures_.lidar_begin_time_ : scan.cloud->back().time;
+        const double expected = scan_num_ > 0 ? lidar_mean_scantime_ : lo::lidar_time_interval;
+        if (!has_raw_end && scan.cloud->size() <= 1) {
             LOG(WARNING) << "Too few input point cloud!";
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
-        } else if (measures_.scan_->points.back().time < 0.5 * lidar_mean_scantime_) {
-            lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+            lidar_end_time_ = measures_.lidar_begin_time_ + expected;
+        } else if ((!has_raw_end && duration <= 0.5 * lidar_mean_scantime_) || duration > 5 * expected) {
+            lidar_end_time_ = measures_.lidar_begin_time_ + expected;
         } else {
             scan_num_++;
-            lidar_end_time_ = measures_.lidar_begin_time_ +
-                              measures_.scan_->points.back().time;
-
-            lidar_mean_scantime_ +=
-                (measures_.scan_->points.back().time - lidar_mean_scantime_) / scan_num_;
-
-            if ((lidar_end_time_ - measures_.lidar_begin_time_) > 5 * lo::lidar_time_interval) {
-                /// timestamp 有异常
-                lidar_end_time_ = measures_.lidar_begin_time_ + lo::lidar_time_interval;
-                lidar_mean_scantime_ = lo::lidar_time_interval;
-            }
+            lidar_end_time_ = has_raw_end ? scan.end_time : measures_.lidar_begin_time_ + duration;
+            lidar_mean_scantime_ += (duration - lidar_mean_scantime_) / scan_num_;
         }
-
-        lo::lidar_time_interval = lidar_mean_scantime_;
 
         // LOG(INFO) << "recompute lidar end time: " << std::setprecision(14) << lidar_end_time_;
         measures_.lidar_end_time_ = lidar_end_time_;

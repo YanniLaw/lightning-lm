@@ -41,7 +41,7 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     sensor_dispatcher_ = std::make_unique<sys::SensorDispatcher>(
         dispatcher_options,
         [this](const IMUPtr& imu) { ProcessIMUOnWorker(imu); },
-        [this](const CloudPtr& scan) { ProcessLidarOnWorker(scan); },
+        [this](const CloudPtr& scan, double end_time) { ProcessLidarOnWorker(scan, end_time); },
         [this](const OdomPtr& data) {
           ProcessWheelOdometryOnWorker(data);
         });
@@ -316,16 +316,16 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     sensor_dispatcher_->AddImu(imu);
 }
 
-bool SlamSystem::ProcessLidar(const CloudPtr& cloud) {
+bool SlamSystem::ProcessLidar(const CloudPtr& cloud, double end_time) {
     if (!running_ || !lio_) {
         return false;
     }
 
     if (!options_.online_mode_ || !sensor_dispatcher_) {
-        return ProcessLidarOnWorker(cloud);
+        return ProcessLidarOnWorker(cloud, end_time);
     }
 
-    return sensor_dispatcher_->AddPointCloud(cloud) == InputResult::Accepted;
+    return sensor_dispatcher_->AddPointCloud(cloud, end_time) == InputResult::Accepted;
 }
 
 void SlamSystem::ProcessIMUOnWorker(const IMUPtr& imu) {
@@ -335,11 +335,11 @@ void SlamSystem::ProcessIMUOnWorker(const IMUPtr& imu) {
     lio_->AddImu(imu);
 }
 
-bool SlamSystem::ProcessLidarOnWorker(const CloudPtr& cloud) {
+bool SlamSystem::ProcessLidarOnWorker(const CloudPtr& cloud, double end_time) {
     if (!lio_) {
         return false;
     }
-    const LIOInputStatus result = lio_->AddPointCloud(cloud);
+    const LIOInputStatus result = lio_->AddPointCloud(cloud, end_time);
     return result == LIOInputStatus::kAccepted;
 }
 

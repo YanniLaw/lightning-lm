@@ -5,7 +5,9 @@
 #include <pcl/common/transforms.h>
 #include <pcl_conversions/pcl_conversions.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 #include "core/lightning_math.hpp"
@@ -75,19 +77,22 @@ bool PointCloudPreprocess::Process(const sensor_msgs::msg::PointCloud2 &msg, Clo
     return !output->empty();
 }
 
-bool PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg &msg, CloudPtr &output) {
+bool PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg &msg, CloudPtr &output, double *end_time) {
     if (lidar_type_ != LidarType::AVIA || msg.point_num < 2 || msg.point_num > msg.points.size()) {
         return false;
     }
-    HandleLivox(msg);
+    const double duration = HandleLivox(msg);
     output = std::make_shared<PointCloudType>(cloud_out_);
     pcl_conversions::toPCL(msg.header, output->header);
+    if (end_time) {
+        *end_time = duration > 0.0 ? math::ToSec(output->header.stamp) + duration : 0.0;
+    }
     pcl::transformPointCloud(*output, *output, imu_from_lidar_.matrix());
     output->header.frame_id = "imu_frame";
     return !output->empty();
 }
 
-void PointCloudPreprocess::HandleLivox(const livox_ros_driver2::msg::CustomMsg &msg) {
+double PointCloudPreprocess::HandleLivox(const livox_ros_driver2::msg::CustomMsg &msg) {
     cloud_out_.clear();
     cloud_full_.clear();
 
@@ -98,8 +103,11 @@ void PointCloudPreprocess::HandleLivox(const livox_ros_driver2::msg::CustomMsg &
 
     std::vector<char> is_valid_pt(plsize, 0);
     std::vector<uint> index(plsize - 1);
+    // 建立索引时统计原始采集时长，避免抽点或盲区过滤缩短扫描区间。
+    std::uint32_t max_offset_ns = msg.points.front().offset_time;
     for (uint i = 0; i < plsize - 1; ++i) {
         index[i] = i + 1;  // 从1开始
+        max_offset_ns = std::max(max_offset_ns, msg.points[i + 1].offset_time);
     }
     // TODO: 这里的点云过滤可能会有点问题，最好考虑到线号line
     std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const uint &i) {
@@ -141,6 +149,7 @@ void PointCloudPreprocess::HandleLivox(const livox_ros_driver2::msg::CustomMsg &
     cloud_out_.width = cloud_out_.size();
     cloud_out_.height = 1;
     cloud_out_.is_dense = false;
+    return max_offset_ns / 1e9;
 }
 
 void PointCloudPreprocess::Oust64Handler(const sensor_msgs::msg::PointCloud2 &msg) {
